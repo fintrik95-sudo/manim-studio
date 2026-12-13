@@ -1,0 +1,24 @@
+{
+  "episode": "01_no_cost_emi",
+  "cues": [
+    { "sfx": "whoosh.wav", "time": 0.0, "volume": 0.30 },
+    { "sfx": "pop.wav", "time": 4.2, "volume": 0.28 },
+    { "sfx": "alert.wav", "time": 10.55, "volume": 0.32 },
+    { "sfx": "whoosh.wav", "time": 16.91, "volume": 0.25 },
+    { "sfx": "tick.wav", "time": 33.15, "volume": 0.30 },
+    { "sfx": "ding.wav", "time": 38.0, "volume": 0.28 },
+    { "sfx": "whoosh.wav", "time": 42.15, "volume": 0.25 },
+    { "sfx": "tick.wav", "time": 46.0, "volume": 0.25 },
+    { "sfx": "tick.wav", "time": 52.17, "volume": 0.28 },
+    { "sfx": "alert.wav", "time": 56.5, "volume": 0.28 },
+    { "sfx": "tick.wav", "time": 61.67, "volume": 0.25 },
+    { "sfx": "alert.wav", "time": 66.59, "volume": 0.35 },
+    { "sfx": "pop.wav", "time": 70.0, "volume": 0.25 },
+    { "sfx": "alert.wav", "time": 74.59, "volume": 0.38 },
+    { "sfx": "whoosh.wav", "time": 79.69, "volume": 0.25 },
+    { "sfx": "pop.wav", "time": 87.65, "volume": 0.28 },
+    { "sfx": "pop.wav", "time": 89.2, "volume": 0.28 },
+    { "sfx": "pop.wav", "time": 90.77, "volume": 0.28 },
+    { "sfx": "ding.wav", "time": 93.0, "volume": 0.35 }
+  ]
+}
