@@ -44,6 +44,7 @@ jobs:
       contents: read
     container:
       image: manimcommunity/manim:stable
+      options: --user root
 
     steps:
       - name: Checkout repository
