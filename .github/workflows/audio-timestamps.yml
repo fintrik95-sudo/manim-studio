@@ -1,0 +1,77 @@
+name: "Stage 1 - Audio & Timestamps"
+
+on:
+  workflow_dispatch:
+    inputs:
+      script_file:
+        description: "Path to episode script JSON (e.g. episodes/01_no_cost_emi/script.json)"
+        required: true
+        default: "episodes/01_no_cost_emi/script.json"
+        type: string
+      whisper_model:
+        description: "faster-whisper model size"
+        required: false
+        default: "medium"
+        type: choice
+        options:
+          - small
+          - medium
+          - large-v3
+      voice_name:
+        description: "Gemini TTS prebuilt voice name (e.g. Charon, Kore, Puck, Aoede)"
+        required: false
+        default: "Charon"
+        type: string
+
+jobs:
+  audio-and-timestamps:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies (faster-whisper + ffmpeg)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install --upgrade pip
+          pip install faster-whisper
+
+      - name: Generate Hindi voiceover (Gemini TTS)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          EP_DIR=$(dirname "${{ inputs.script_file }}")
+          OUT_DIR="output/$(basename "$EP_DIR")"
+          mkdir -p "$OUT_DIR"
+          echo "OUT_DIR=$OUT_DIR" >> "$GITHUB_ENV"
+          echo "EP_NAME=$(basename "$EP_DIR")" >> "$GITHUB_ENV"
+          python scripts/generate_tts.py \
+            --script "${{ inputs.script_file }}" \
+            --out-dir "$OUT_DIR" \
+            --voice "${{ inputs.voice_name }}"
+
+      - name: Extract exact word timestamps (faster-whisper)
+        run: |
+          python scripts/extract_timestamps.py \
+            --audio "$OUT_DIR/voiceover.wav" \
+            --out "$OUT_DIR/timestamps.json" \
+            --model "${{ inputs.whisper_model }}" \
+            --language hi
+
+      - name: Upload audio and timestamps artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.EP_NAME }}-audio-timestamps
+          path: |
+            ${{ env.OUT_DIR }}/voiceover.wav
+            ${{ env.OUT_DIR }}/timestamps.json
+            ${{ env.OUT_DIR }}/chunk_meta.json
+          if-no-files-found: error

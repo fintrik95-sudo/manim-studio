@@ -1,0 +1,122 @@
+name: "Stage 2 - Manim Cloud Render"
+
+on:
+  workflow_dispatch:
+    inputs:
+      scene_file:
+        description: "Path to Manim scene file (e.g. scenes/ep01_no_cost_emi.py)"
+        required: true
+        type: string
+      scene_name:
+        description: "Manim Scene class name (e.g. NoCostEMIScene)"
+        required: true
+        type: string
+      quality:
+        description: "Render quality (l=480p, m=720p, h=1080p)"
+        required: false
+        default: "h"
+        type: choice
+        options:
+          - l
+          - m
+          - h
+      audio_artifact_run_id:
+        description: "Optional: Stage 1 workflow run ID to download voiceover.wav"
+        required: false
+        default: ""
+        type: string
+      audio_file:
+        description: "Optional: Repo path to voiceover.wav if not using run ID"
+        required: false
+        default: ""
+        type: string
+      sfx_cues:
+        description: "Optional: Repo path to sfx_cues.json for UI sound effects"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    container:
+      image: manimcommunity/manim:stable
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Register project fonts
+        run: |
+          if [ -d "assets/fonts" ] && [ "$(ls -A assets/fonts)" ]; then
+            mkdir -p ~/.local/share/fonts
+            cp assets/fonts/* ~/.local/share/fonts/
+            fc-cache -f
+          fi
+
+      - name: Download voiceover from Stage 1 run (if provided)
+        if: ${{ inputs.audio_artifact_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p output/stage1
+          if command -v gh >/dev/null 2>&1; then
+            gh run download "${{ inputs.audio_artifact_run_id }}" --dir output/stage1
+          else
+            python3 - << 'EOF'
+          import io, json, os, urllib.request, zipfile
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_id = "${{ inputs.audio_artifact_run_id }}"
+          token = os.environ["GH_TOKEN"]
+          url = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts"
+          req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
+          with urllib.request.urlopen(req) as resp:
+              data = json.loads(resp.read().decode())
+          if not data.get("artifacts"):
+              raise RuntimeError(f"No artifacts found for run {run_id}")
+          art = data["artifacts"][0]
+          dreq = urllib.request.Request(art["archive_download_url"], headers={"Authorization": f"Bearer {token}"})
+          with urllib.request.urlopen(dreq) as dresp:
+              with zipfile.ZipFile(io.BytesIO(dresp.read())) as zf:
+                  zf.extractall("output/stage1")
+          EOF
+          fi
+          find output/stage1 -maxdepth 2 -type f
+
+      - name: Render Manim scene
+        run: |
+          manim -q${{ inputs.quality }} "${{ inputs.scene_file }}" "${{ inputs.scene_name }}" --media_dir output
+
+      - name: Mix voiceover and SFX into final video
+        run: |
+          RAW_VIDEO=$(find output/videos -type f -name "${{ inputs.scene_name }}.mp4" | head -n 1)
+          if [ -z "$RAW_VIDEO" ]; then
+            RAW_VIDEO=$(find output/videos -type f -name "*.mp4" | head -n 1)
+          fi
+          echo "Raw video: $RAW_VIDEO"
+
+          AUDIO_PATH="${{ inputs.audio_file }}"
+          if [ -z "$AUDIO_PATH" ] && [ -d "output/stage1" ]; then
+            AUDIO_PATH=$(find output/stage1 -type f -name "voiceover.wav" | head -n 1)
+          fi
+
+          if [ -n "$AUDIO_PATH" ] && [ -f "$AUDIO_PATH" ]; then
+            python3 scripts/mix_audio.py \
+              --video "$RAW_VIDEO" \
+              --voiceover "$AUDIO_PATH" \
+              --sfx-cues "${{ inputs.sfx_cues }}" \
+              --sfx-dir "assets/sfx" \
+              --out "output/${{ inputs.scene_name }}_final.mp4"
+          else
+            cp "$RAW_VIDEO" "output/${{ inputs.scene_name }}_final.mp4"
+          fi
+
+      - name: Upload rendered video artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.scene_name }}-video
+          path: output/${{ inputs.scene_name }}_final.mp4
+          if-no-files-found: error

@@ -1,0 +1,47 @@
+{
+  "fonts": [
+    "Inter-Bold.otf",
+    "Inter-Regular.otf",
+    "Inter-SemiBold.otf",
+    "NotoSansDevanagari-Variable.ttf"
+  ],
+  "icons": [
+    "arrow-right.svg",
+    "calculator.svg",
+    "calendar.svg",
+    "car.svg",
+    "chart-column.svg",
+    "chart-pie.svg",
+    "circle-check.svg",
+    "circle-x.svg",
+    "clock.svg",
+    "coins.svg",
+    "credit-card.svg",
+    "house.svg",
+    "indian-rupee.svg",
+    "landmark.svg",
+    "laptop.svg",
+    "lock.svg",
+    "percent.svg",
+    "shield-check.svg",
+    "shield.svg",
+    "shopping-cart.svg",
+    "smartphone.svg",
+    "tag.svg",
+    "trending-down.svg",
+    "trending-up.svg",
+    "wallet.svg"
+  ],
+  "sfx": [
+    "alert.wav",
+    "ding.wav",
+    "pop.wav",
+    "tick.wav",
+    "whoosh.wav"
+  ],
+  "license_notes": {
+    "icons": "Lucide Icons (ISC License - free for commercial use)",
+    "fonts": "Inter & Noto Sans Devanagari (SIL OFL - free for commercial use)",
+    "sfx": "Synthesized minimalist UI SFX (public domain / 100% copyright-free)"
+  }
+}
