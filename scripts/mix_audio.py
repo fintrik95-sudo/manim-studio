@@ -5,8 +5,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 from pathlib import Path
+
+
+def find_ffmpeg() -> str:
+    """Resolve system ffmpeg executable, falling back to imageio-ffmpeg if available."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        return ffmpeg_bin
+    try:
+        import imageio_ffmpeg  # type: ignore
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception as exc:
+        raise FileNotFoundError(
+            "ffmpeg executable not found in PATH and imageio-ffmpeg is unavailable."
+        ) from exc
 
 
 def main() -> int:
@@ -21,7 +37,13 @@ def main() -> int:
     video_path = Path(args.video)
     voice_path = Path(args.voiceover)
     out_path = Path(args.out)
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Input video not found: {video_path}")
+    if not voice_path.is_file():
+        raise FileNotFoundError(f"Input voiceover not found: {voice_path}")
     out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    ffmpeg_bin = find_ffmpeg()
 
     cues = []
     if args.sfx_cues and Path(args.sfx_cues).is_file():
@@ -40,7 +62,7 @@ def main() -> int:
                 "volume": float(cue.get("volume", 0.35)),
             })
 
-    cmd = ["ffmpeg", "-y", "-i", str(video_path), "-i", str(voice_path)]
+    cmd = [ffmpeg_bin, "-y", "-i", str(video_path), "-i", str(voice_path)]
 
     if not valid_cues:
         cmd += [
@@ -49,6 +71,7 @@ def main() -> int:
             "-c:v", "copy",
             "-c:a", "aac",
             "-b:a", "192k",
+            "-movflags", "+faststart",
             "-shortest",
             str(out_path),
         ]
@@ -56,13 +79,14 @@ def main() -> int:
         for cue in valid_cues:
             cmd += ["-i", cue["path"]]
 
-        filter_parts = ["[1:a]volume=1.0[vo]"]
+        filter_parts = ["[1:a]aresample=44100,volume=1.0[vo]"]
         mix_labels = ["[vo]"]
         for i, cue in enumerate(valid_cues, start=2):
             label = f"[s{i}]"
             delay = cue["time_ms"]
             vol = cue["volume"]
-            filter_parts.append(f"[{i}:a]volume={vol:.2f},adelay={delay}|{delay}{label}")
+            delay_filter = f",adelay={delay}:all=1" if delay > 0 else ""
+            filter_parts.append(f"[{i}:a]aresample=44100,volume={vol:.2f}{delay_filter}{label}")
             mix_labels.append(label)
 
         mix_inputs = "".join(mix_labels)
@@ -77,6 +101,7 @@ def main() -> int:
             "-c:v", "copy",
             "-c:a", "aac",
             "-b:a", "192k",
+            "-movflags", "+faststart",
             str(out_path),
         ]
 

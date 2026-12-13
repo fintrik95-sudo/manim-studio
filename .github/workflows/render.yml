@@ -77,6 +77,10 @@ jobs:
           if [ -z "$RAW_VIDEO" ]; then
             RAW_VIDEO=$(find output/videos -type f -name "*.mp4" | head -n 1)
           fi
+          if [ -z "$RAW_VIDEO" ] || [ ! -f "$RAW_VIDEO" ]; then
+            echo "ERROR: No rendered MP4 found under output/videos" >&2
+            exit 1
+          fi
           echo "Raw video: $RAW_VIDEO"
 
           AUDIO_PATH="${{ inputs.audio_file }}"
@@ -85,6 +89,10 @@ jobs:
           fi
 
           if [ -n "$AUDIO_PATH" ] && [ -f "$AUDIO_PATH" ]; then
+            if ! command -v ffmpeg >/dev/null 2>&1; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq && apt-get install -y -qq --no-install-recommends ffmpeg
+            fi
             python3 scripts/mix_audio.py \
               --video "$RAW_VIDEO" \
               --voiceover "$AUDIO_PATH" \
