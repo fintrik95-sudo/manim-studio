@@ -60,32 +60,12 @@ jobs:
 
       - name: Download voiceover from Stage 1 run (if provided)
         if: ${{ inputs.audio_artifact_run_id != '' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p output/stage1
-          if command -v gh >/dev/null 2>&1; then
-            gh run download "${{ inputs.audio_artifact_run_id }}" --dir output/stage1
-          else
-            python3 - << 'EOF'
-          import io, json, os, urllib.request, zipfile
-          repo = os.environ["GITHUB_REPOSITORY"]
-          run_id = "${{ inputs.audio_artifact_run_id }}"
-          token = os.environ["GH_TOKEN"]
-          url = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts"
-          req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
-          with urllib.request.urlopen(req) as resp:
-              data = json.loads(resp.read().decode())
-          if not data.get("artifacts"):
-              raise RuntimeError(f"No artifacts found for run {run_id}")
-          art = data["artifacts"][0]
-          dreq = urllib.request.Request(art["archive_download_url"], headers={"Authorization": f"Bearer {token}"})
-          with urllib.request.urlopen(dreq) as dresp:
-              with zipfile.ZipFile(io.BytesIO(dresp.read())) as zf:
-                  zf.extractall("output/stage1")
-          EOF
-          fi
-          find output/stage1 -maxdepth 2 -type f
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.audio_artifact_run_id }}
+          github-token: ${{ github.token }}
+          path: output/stage1
+          merge-multiple: true
 
       - name: Render Manim scene
         run: |
