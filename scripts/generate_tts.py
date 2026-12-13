@@ -146,20 +146,12 @@ def main() -> int:
 
     script_path = Path(args.script)
     script = json.loads(script_path.read_text(encoding="utf-8"))
+    chunks = script.get("chunks") or []
+    if not chunks:
+        print("ERROR: script.json has no 'chunks' array.", file=sys.stderr)
+        return 1
 
-    # Default to a single TTS request for the entire script to preserve daily RPD quota.
-    if isinstance(script.get("text"), str) and script["text"].strip():
-        chunks = [{"id": "full", "section": "full", "pause_after_ms": 200, "text": script["text"].strip()}]
-    else:
-        raw_chunks = script.get("chunks") or []
-        if not raw_chunks:
-            print("ERROR: script.json has neither 'text' nor 'chunks'.", file=sys.stderr)
-            return 1
-        combined = " ".join(c["text"].strip() for c in raw_chunks if c.get("text", "").strip())
-        chunks = [{"id": "full", "section": "full", "pause_after_ms": 200, "text": combined}]
-
-    # Keep style prompt empty by default so TTS never speaks stage directions aloud.
-    style_prompt = ""
+    style_prompt = script.get("tts_style_prompt", "")
     models = [m.strip() for m in args.models.split(",") if m.strip()] or list(DEFAULT_MODELS)
 
     out_dir = Path(args.out_dir)
