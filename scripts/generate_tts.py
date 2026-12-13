@@ -20,10 +20,10 @@ import wave
 from pathlib import Path
 
 DEFAULT_MODELS = [
-    "gemini-2.5-flash-preview-tts",
     "gemini-3.8-flash-tts",
     "gemini-3.8-flash-lite-tts",
     "gemini-3.1-flash-tts",
+    "gemini-2.5-flash-preview-tts",
 ]
 
 API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
