@@ -1,0 +1,879 @@
+#!/usr/bin/env python3
+"""Autonomous Gemini 4 Hydrogen agent that plans, writes, audits, and auto-fixes ManimCE videos.
+
+Reads project rules (AGENTS.md, DATA_RULE.md), skills (skills/manim-composer,
+skills/manimce-best-practices), available assets (icons, sfx, fonts), and Whisper
+timestamps.json, then orchestrates Gemini 4 Hydrogen (High Thinking) to produce a
+verified ManimCE scene bundle and sfx_cues.json without any manual coding.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import wave
+from pathlib import Path
+from typing import Any
+
+API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+
+FORBIDDEN_CODE_PATTERNS: list[tuple[str, str]] = [
+    (r"\bfrom\s+manimlib\b|\bimport\s+manimlib\b", "ManimGL import 'manimlib' is invalid; use 'from manim import *'."),
+    (r"\bShowCreation\b", "Deprecated 'ShowCreation'; use 'Create' in ManimCE."),
+    (r"\bTextMobject\b|\bTexMobject\b", "Deprecated 'TextMobject'/'TexMobject'; use 'Text' or 'Tex'/'MathTex'."),
+    (r"\bFadeInFrom\b|\bFadeOutAndShift\b", "Deprecated FadeInFrom/FadeOutAndShift; use FadeIn(..., shift=...) / FadeOut(..., shift=...)."),
+    (r"\.get_graph\s*\(", "Deprecated '.get_graph()'; use 'axes.plot(...)' in ManimCE."),
+    (r"\bCONFIG\s*=\s*\{", "ManimGL 'CONFIG' dict pattern is unsupported in ManimCE."),
+    (r"\bcamera\.frame\b", "'camera.frame' only works in MovingCameraScene, not standard Scene."),
+]
+
+CORE_RULE_FILES = [
+    "scenes.md",
+    "mobjects.md",
+    "animations.md",
+    "creation-animations.md",
+    "transform-animations.md",
+    "animation-groups.md",
+    "text.md",
+    "text-animations.md",
+    "positioning.md",
+    "grouping.md",
+    "axes.md",
+    "graphing.md",
+    "shapes.md",
+    "lines.md",
+    "colors.md",
+    "styling.md",
+    "timing.md",
+    "updaters.md",
+    "camera.md",
+    "latex.md",
+]
+
+
+def find_repo_root(start: Path) -> Path:
+    for p in [start, *start.parents]:
+        if (p / "assets").is_dir() and (p / "skills").is_dir():
+            return p
+    return Path.cwd()
+
+
+def read_text_safe(path: Path, max_chars: int = 12000) -> str:
+    if not path.is_file():
+        return ""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if len(text) > max_chars:
+        return text[:max_chars] + "\n...[truncated]..."
+    return text
+
+
+def get_wav_duration(wav_path: Path) -> float:
+    with wave.open(str(wav_path), "rb") as w:
+        return w.getnframes() / float(w.getframerate())
+
+
+def extract_code_or_json(raw: str, expect: str = "json") -> str:
+    """Strip markdown fences cleanly and extract JSON or Python payload."""
+    text = raw.strip()
+
+    if expect == "json":
+        try:
+            json.loads(text)
+            return text
+        except json.JSONDecodeError:
+            pass
+
+        # Strip outermost markdown fence if present
+        outer = re.match(r"^```(?:json)?\s*\n(.*)\n```\s*$", text, re.DOTALL | re.IGNORECASE)
+        if outer:
+            candidate = outer.group(1).strip()
+            try:
+                json.loads(candidate)
+                return candidate
+            except json.JSONDecodeError:
+                text = candidate
+
+        first_brace = text.find("{")
+        last_brace = text.rfind("}")
+        if first_brace != -1 and last_brace > first_brace:
+            candidate = text[first_brace : last_brace + 1]
+            json.loads(candidate)
+            return candidate
+        raise ValueError("Response did not contain valid JSON.")
+
+    fence_pattern = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+    matches = fence_pattern.findall(text)
+    if matches:
+        return max(matches, key=len).strip()
+    return text
+
+
+class GeminiClient:
+    """Rate-limit-aware Gemini REST client with thinkingConfig and fallback support."""
+
+    def __init__(
+        self,
+        api_key: str,
+        models: list[str],
+        thinking_level: str = "high",
+        inter_call_delay: float = 15.0,
+    ) -> None:
+        self.api_key = api_key
+        self.models = models
+        self.thinking_level = thinking_level
+        self.inter_call_delay = inter_call_delay
+        self.last_call_ts = 0.0
+        self.call_count = 0
+        self.history_log: list[dict[str, Any]] = []
+
+    def _wait_rate_limit(self) -> None:
+        if self.last_call_ts > 0 and self.inter_call_delay > 0:
+            elapsed = time.monotonic() - self.last_call_ts
+            remaining = self.inter_call_delay - elapsed
+            if remaining > 0:
+                print(f"[rate] Waiting {remaining:.1f}s to respect 5 RPM limit...", flush=True)
+                time.sleep(remaining)
+
+    def generate(
+        self,
+        purpose: str,
+        system_prompt: str,
+        user_prompt: str,
+        expect: str = "text",
+        max_output_tokens: int = 65536,
+    ) -> str:
+        last_error: Exception | None = None
+
+        for model in self.models:
+            use_thinking = self.thinking_level.lower() in ("low", "medium", "high", "xhigh")
+            for attempt in range(1, 5):
+                self._wait_rate_limit()
+                self.last_call_ts = time.monotonic()
+                self.call_count += 1
+
+                gen_cfg: dict[str, Any] = {
+                    "maxOutputTokens": max_output_tokens,
+                    "temperature": 0.4,
+                }
+                if use_thinking:
+                    gen_cfg["thinkingConfig"] = {"thinkingLevel": self.thinking_level.lower()}
+
+                payload = {
+                    "systemInstruction": {"parts": [{"text": system_prompt}]},
+                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                    "generationConfig": gen_cfg,
+                }
+
+                url = f"{API_BASE}/{model}:generateContent?key={self.api_key}"
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+
+                t0 = time.monotonic()
+                try:
+                    print(
+                        f"[api #{self.call_count}] {purpose} -> model={model} "
+                        f"(thinking={self.thinking_level if use_thinking else 'default'}, attempt={attempt})",
+                        flush=True,
+                    )
+                    with urllib.request.urlopen(req, timeout=300) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+
+                    dt = time.monotonic() - t0
+                    candidates = data.get("candidates") or []
+                    if not candidates:
+                        raise RuntimeError(f"Empty candidates from {model}: {data}")
+
+                    cand = candidates[0]
+                    finish_reason = cand.get("finishReason", "UNKNOWN")
+                    parts = cand.get("content", {}).get("parts") or []
+                    # Exclude internal thinking parts (thought=True)
+                    text_parts = [
+                        p.get("text", "")
+                        for p in parts
+                        if isinstance(p, dict) and not p.get("thought", False) and p.get("text")
+                    ]
+                    raw_text = "\n".join(text_parts).strip()
+                    if not raw_text:
+                        raise RuntimeError(f"No non-thought text returned by {model} (finishReason={finish_reason})")
+                    if finish_reason == "MAX_TOKENS":
+                        raise RuntimeError(f"Output truncated at MAX_TOKENS on {model} for {purpose}")
+
+                    usage = data.get("usageMetadata") or {}
+                    self.history_log.append({
+                        "call": self.call_count,
+                        "purpose": purpose,
+                        "model": model,
+                        "elapsed_sec": round(dt, 2),
+                        "finish_reason": finish_reason,
+                        "usage": usage,
+                    })
+                    print(
+                        f"[api #{self.call_count}] OK in {dt:.1f}s "
+                        f"(tokens: prompt={usage.get('promptTokenCount')}, "
+                        f"out={usage.get('candidatesTokenCount')}, "
+                        f"thoughts={usage.get('thoughtsTokenCount')})",
+                        flush=True,
+                    )
+
+                    if expect == "json":
+                        return extract_code_or_json(raw_text, expect="json")
+                    if expect == "python":
+                        return extract_code_or_json(raw_text, expect="python")
+                    return raw_text
+
+                except urllib.error.HTTPError as exc:
+                    body = exc.read().decode("utf-8", errors="replace")[:800]
+                    last_error = RuntimeError(f"{model} HTTP {exc.code}: {body}")
+                    print(f"[warn] {last_error}", file=sys.stderr, flush=True)
+                    if exc.code == 400 and use_thinking and "thinking" in body.lower():
+                        use_thinking = False
+                        continue
+                    if exc.code in (400, 404):
+                        break  # Try next fallback model
+                    if exc.code == 429:
+                        wait_s = min(95, 25 * attempt)
+                        print(f"[rate] HTTP 429 on {model}; sleeping {wait_s}s...", file=sys.stderr, flush=True)
+                        time.sleep(wait_s)
+                        continue
+                    if exc.code >= 500:
+                        time.sleep(10 * attempt)
+                        continue
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    print(f"[warn] {model} attempt {attempt} failed: {exc}", file=sys.stderr, flush=True)
+                    time.sleep(8 * attempt)
+
+        raise RuntimeError(f"All models failed for '{purpose}'. Last error: {last_error}")
+
+
+def load_project_context(repo_root: Path) -> dict[str, Any]:
+    icons = sorted(p.name for p in (repo_root / "assets" / "icons").glob("*.svg"))
+    sfx = sorted(p.name for p in (repo_root / "assets" / "sfx").glob("*.wav"))
+    fonts = sorted(p.name for p in (repo_root / "assets" / "fonts").glob("*"))
+
+    rules_bundle = []
+    for fname in CORE_RULE_FILES:
+        content = read_text_safe(repo_root / "skills" / "manimce-best-practices" / "rules" / fname, max_chars=7000)
+        if content:
+            rules_bundle.append(f"### Rule: {fname}\n{content}")
+
+    composer_refs = []
+    for fname in ("narrative-patterns.md", "visual-techniques.md", "scene-examples.md"):
+        content = read_text_safe(repo_root / "skills" / "manim-composer" / "references" / fname, max_chars=7000)
+        if content:
+            composer_refs.append(f"### Composer Reference: {fname}\n{content}")
+
+    return {
+        "agents_md": read_text_safe(repo_root / "AGENTS.md", max_chars=8000),
+        "data_rule_md": read_text_safe(repo_root / "DATA_RULE.md", max_chars=8000),
+        "composer_skill": read_text_safe(repo_root / "skills" / "manim-composer" / "SKILL.md", max_chars=8000),
+        "composer_refs": "\n\n".join(composer_refs),
+        "manimce_skill": read_text_safe(repo_root / "skills" / "manimce-best-practices" / "SKILL.md", max_chars=8000),
+        "manimce_rules": "\n\n".join(rules_bundle),
+        "icons": icons,
+        "sfx": sfx,
+        "fonts": fonts,
+    }
+
+
+def format_segments_summary(ts_data: dict[str, Any]) -> str:
+    lines = []
+    for seg in ts_data.get("segments", []):
+        lines.append(f"[{seg['id']:03d}] {seg['start']:.2f}s -> {seg['end']:.2f}s | {seg['text']}")
+    return "\n".join(lines)
+
+
+def format_window_timestamps(ts_data: dict[str, Any], start_sec: float, end_sec: float) -> str:
+    lines = []
+    for seg in ts_data.get("segments", []):
+        if seg["end"] >= start_sec - 2.0 and seg["start"] <= end_sec + 2.0:
+            words_str = " ".join(f"{w['word']}({w['start']:.2f})" for w in seg.get("words", []))
+            lines.append(
+                f"[{seg['start']:.2f}s - {seg['end']:.2f}s] {seg['text']}\n  words: {words_str}"
+            )
+    return "\n".join(lines)
+
+
+def audit_generated_bundle(
+    bundle_dir: Path,
+    scene_name: str,
+    total_duration: float,
+    valid_icons: set[str],
+    valid_sfx: set[str],
+) -> list[str]:
+    """Static pre-render audit catching syntax, asset, LaTeX, and deprecated Manim issues."""
+    errors: list[str] = []
+
+    py_files = sorted(bundle_dir.glob("*.py"))
+    if not (bundle_dir / "scene.py").is_file():
+        errors.append("Missing required file: scene.py")
+    if not (bundle_dir / "common.py").is_file():
+        errors.append("Missing required file: common.py")
+
+    part_files = sorted(bundle_dir.glob("part_*.py"))
+    if not part_files:
+        errors.append("Missing required part_*.py files")
+
+    devanagari_re = re.compile(r"[\u0900-\u097F₹]")
+
+    for py_file in py_files:
+        src = py_file.read_text(encoding="utf-8", errors="replace")
+        try:
+            tree = ast.parse(src, filename=py_file.name)
+        except SyntaxError as exc:
+            errors.append(f"{py_file.name}: SyntaxError line {exc.lineno}: {exc.msg}")
+            continue
+
+        for pat, msg in FORBIDDEN_CODE_PATTERNS:
+            if re.search(pat, src):
+                errors.append(f"{py_file.name}: {msg}")
+
+        # Check all string literals referencing .svg files
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                val = node.value.strip()
+                if val.endswith(".svg"):
+                    icon_name = Path(val).name
+                    if icon_name not in valid_icons:
+                        errors.append(
+                            f"{py_file.name}: Unknown SVG icon '{val}'. Valid icons: {sorted(valid_icons)}"
+                        )
+
+            # Check MathTex / Tex calls for Devanagari or Rupee symbol
+            if isinstance(node, ast.Call):
+                func_name = ""
+                if isinstance(node.func, ast.Name):
+                    func_name = node.func.id
+                elif isinstance(node.func, ast.Attribute):
+                    func_name = node.func.attr
+                if func_name in ("MathTex", "Tex"):
+                    for arg in node.args:
+                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                            if devanagari_re.search(arg.value):
+                                errors.append(
+                                    f"{py_file.name}: {func_name} contains Hindi/₹ ('{arg.value[:40]}'); "
+                                    "use Text(..., font='Noto Sans Devanagari') or Text(..., font='Inter') instead."
+                                )
+
+        if py_file.name == "common.py":
+            defined_names = set()
+            for n in tree.body:
+                if isinstance(n, ast.FunctionDef):
+                    defined_names.add(n.name)
+                elif isinstance(n, ast.Assign):
+                    for t in n.targets:
+                        if isinstance(t, ast.Name):
+                            defined_names.add(t.id)
+                elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+                    defined_names.add(n.target.id)
+            for req_sym in ("BG", "sync_to", "clear_stage"):
+                if req_sym not in defined_names:
+                    errors.append(f"common.py: Missing required symbol '{req_sym}'")
+
+        if py_file.name.startswith("part_"):
+            render_fns = [
+                n for n in tree.body
+                if isinstance(n, ast.FunctionDef) and n.name == "render"
+            ]
+            if not render_fns:
+                errors.append(f"{py_file.name}: Must define top-level function 'def render(scene):'")
+            else:
+                for node in ast.walk(render_fns[0]):
+                    if isinstance(node, ast.Name) and node.id == "self":
+                        errors.append(f"{py_file.name}: Uses 'self' inside render(scene); use 'scene' instead.")
+                        break
+
+            # Check sync_to bounds and monotonicity for literal float args
+            sync_times: list[float] = []
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "sync_to"
+                    and len(node.args) >= 2
+                    and isinstance(node.args[1], ast.Constant)
+                    and isinstance(node.args[1].value, (int, float))
+                ):
+                    t_val = float(node.args[1].value)
+                    if t_val < 0 or t_val > total_duration + 3.0:
+                        errors.append(
+                            f"{py_file.name}: sync_to time {t_val:.2f}s out of bounds [0, {total_duration:.2f}s]"
+                        )
+                    if sync_times and t_val < sync_times[-1] - 0.1:
+                        errors.append(
+                            f"{py_file.name}: Non-monotonic sync_to ({t_val:.2f}s < previous {sync_times[-1]:.2f}s)"
+                        )
+                    sync_times.append(t_val)
+
+        if py_file.name == "scene.py":
+            has_scene = any(
+                isinstance(n, ast.ClassDef) and n.name == scene_name
+                for n in tree.body
+            )
+            if not has_scene:
+                errors.append(f"scene.py: Missing Scene class '{scene_name}'")
+
+    # Validate sfx_cues.json
+    sfx_path = bundle_dir / "sfx_cues.json"
+    if not sfx_path.is_file():
+        errors.append("Missing sfx_cues.json")
+    else:
+        try:
+            sfx_data = json.loads(sfx_path.read_text(encoding="utf-8"))
+            cues = sfx_data if isinstance(sfx_data, list) else sfx_data.get("cues", [])
+            if not isinstance(cues, list):
+                errors.append("sfx_cues.json: 'cues' must be a list")
+            else:
+                for idx, cue in enumerate(cues):
+                    if not isinstance(cue, dict):
+                        errors.append(f"sfx_cues.json[{idx}]: cue must be an object")
+                        continue
+                    sfx_name = str(cue.get("sfx", ""))
+                    if sfx_name not in valid_sfx:
+                        errors.append(f"sfx_cues.json[{idx}]: invalid sfx '{sfx_name}'. Valid: {sorted(valid_sfx)}")
+                    t = float(cue.get("time", -1))
+                    if t < 0 or t > total_duration + 1.0:
+                        errors.append(f"sfx_cues.json[{idx}]: time {t} out of bounds [0, {total_duration:.2f}]")
+        except Exception as exc:
+            errors.append(f"sfx_cues.json parse error: {exc}")
+
+    return errors
+
+
+def run_manim_check(bundle_dir: Path, scene_name: str, quality: str = "l") -> tuple[bool, str]:
+    """Run Manim low-quality render check across the full scene."""
+    verify_media = bundle_dir.parent / f"_verify_media_{bundle_dir.name}"
+    shutil.rmtree(verify_media, ignore_errors=True)
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{bundle_dir}{os.pathsep}{existing_pp}" if existing_pp else str(bundle_dir)
+
+    cmd = [
+        "manim",
+        f"-q{quality}",
+        str(bundle_dir / "scene.py"),
+        scene_name,
+        "--media_dir",
+        str(verify_media),
+    ]
+    print(f"[verify] Running: {' '.join(cmd)}", flush=True)
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    if proc.returncode != 0:
+        tail = "\n".join(combined.splitlines()[-120:])
+        shutil.rmtree(verify_media, ignore_errors=True)
+        return False, tail
+
+    mp4s = list((verify_media / "videos").rglob(f"{scene_name}.mp4"))
+    if not mp4s:
+        tail = "\n".join(combined.splitlines()[-60:])
+        shutil.rmtree(verify_media, ignore_errors=True)
+        return False, "Manim exited 0 but no output MP4 was produced.\n" + tail
+
+    mp4_name = mp4s[0].name
+    shutil.rmtree(verify_media, ignore_errors=True)
+    return True, mp4_name
+
+
+def build_scene_wrapper(bundle_dir: Path, scene_name: str, part_count: int, total_duration: float) -> str:
+    imports = "\n".join(f"import part_{i}" for i in range(1, part_count + 1))
+    calls = "\n".join(f"        part_{i}.render(self)" for i in range(1, part_count + 1))
+    return f'''from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+_BUNDLE_DIR = str(Path(__file__).resolve().parent)
+if _BUNDLE_DIR not in sys.path:
+    sys.path.insert(0, _BUNDLE_DIR)
+
+from manim import *
+from common import BG, sync_to
+{imports}
+
+
+class {scene_name}(Scene):
+    """Autonomous ManimCE scene generated from Whisper timestamps."""
+
+    def construct(self) -> None:
+        self.camera.background_color = BG
+{calls}
+        sync_to(self, {total_duration:.2f})
+'''
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Autonomous Gemini 4 Hydrogen Manim Video Agent")
+    parser.add_argument("--timestamps", required=True, help="Path to Whisper timestamps.json")
+    parser.add_argument("--audio", required=True, help="Path to voiceover WAV file")
+    parser.add_argument("--out-dir", required=True, help="Directory for generated Manim files")
+    parser.add_argument("--scene-name", default="AutoExplainerScene", help="Target Manim Scene class name")
+    parser.add_argument("--primary-model", default="gemini-4-hydrogen", help="Primary Gemini model ID")
+    parser.add_argument("--fallback-models", default="gemini-3.8-flash,gemini-3.6-flash", help="Comma-separated fallback models")
+    parser.add_argument("--thinking-level", default="high", help="Thinking level (low/medium/high/xhigh)")
+    parser.add_argument("--inter-call-delay", type=float, default=15.0, help="Seconds between API calls")
+    parser.add_argument("--max-fix-attempts", type=int, default=8, help="Max auto-fix attempts on errors")
+    parser.add_argument("--quality-check", default="l", help="Manim quality flag for verification check")
+    parser.add_argument("--skip-render-check", action="store_true", help="Skip manim -ql execution check")
+    args = parser.parse_args()
+
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        print("ERROR: GEMINI_API_KEY is missing.", file=sys.stderr)
+        return 1
+
+    ts_path = Path(args.timestamps).resolve()
+    audio_path = Path(args.audio).resolve()
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if not ts_path.is_file():
+        print(f"ERROR: timestamps.json not found: {ts_path}", file=sys.stderr)
+        return 1
+    if not audio_path.is_file():
+        print(f"ERROR: audio WAV not found: {audio_path}", file=sys.stderr)
+        return 1
+
+    repo_root = find_repo_root(Path(__file__).resolve().parent)
+    ctx = load_project_context(repo_root)
+    ts_data = json.loads(ts_path.read_text(encoding="utf-8"))
+    wav_dur = get_wav_duration(audio_path)
+    ts_dur = float(ts_data.get("duration") or wav_dur)
+    total_duration = max(wav_dur, ts_dur)
+    print(
+        f"[info] Audio duration={wav_dur:.2f}s, timestamps duration={ts_dur:.2f}s, "
+        f"segments={len(ts_data.get('segments', []))}, words={ts_data.get('word_count')}",
+        flush=True,
+    )
+
+    models = [args.primary_model.strip()] + [
+        m.strip() for m in args.fallback_models.split(",") if m.strip()
+    ]
+    client = GeminiClient(
+        api_key=api_key,
+        models=models,
+        thinking_level=args.thinking_level,
+        inter_call_delay=args.inter_call_delay,
+    )
+
+    valid_icons = set(ctx["icons"])
+    valid_sfx = set(ctx["sfx"])
+    part_count = max(1, min(4, round(total_duration / 220.0)))
+
+    # ------------------------------------------------------------------
+    # STEP 1: Architect / Scene Plan + SFX Cues (Call 1)
+    # ------------------------------------------------------------------
+    plan_system = (
+        "You are an expert educational explainer architect and Manim director.\n"
+        "Strictly obey ALL rules in AGENTS.md, DATA_RULE.md, and the manim-composer skill.\n"
+        "Output ONLY valid JSON (no prose outside JSON)."
+    )
+    plan_user = f"""Create a complete scene-by-scene visual plan and SFX cue sheet from this Whisper transcript.
+
+=== AGENTS.md ===
+{ctx['agents_md']}
+
+=== DATA_RULE.md ===
+{ctx['data_rule_md']}
+
+=== SKILL: manim-composer ===
+{ctx['composer_skill']}
+
+{ctx['composer_refs']}
+
+=== AVAILABLE PROJECT ASSETS ===
+- Fonts: {ctx['fonts']} (use "Inter" for English/numbers/₹, "Noto Sans Devanagari" for Hindi)
+- Valid SVG icons in assets/icons/ (ONLY use filenames from this exact list): {ctx['icons']}
+- Valid SFX files in assets/sfx/ (ONLY use filenames from this exact list): {ctx['sfx']}
+
+=== AUDIO TIMELINE ({total_duration:.2f} seconds total) ===
+{format_segments_summary(ts_data)}
+
+=== OUTPUT JSON SCHEMA ===
+Return ONE JSON object with exact keys:
+{{
+  "title": "Episode title",
+  "total_duration": {total_duration:.2f},
+  "parts": [
+    {{
+      "part_number": 1,
+      "start_sec": 0.0,
+      "end_sec": 220.0,
+      "sections": [
+        {{
+          "id": "sec_01",
+          "title": "Short title",
+          "start_sec": 0.0,
+          "end_sec": 55.0,
+          "narration_summary": "What the Hindi voiceover explains here",
+          "visual_metaphor": "Concrete 3b1b/fintech visual diagram, cards, charts, comparisons, or animations — ZERO captions/subtitles",
+          "icons": ["tag.svg"],
+          "key_beats": [
+            {{"time": 2.5, "action": "FadeIn main card + icon"}},
+            {{"time": 12.0, "action": "Animate comparison bar or equation"}}
+          ]
+        }}
+      ]
+    }}
+  ],
+  "sfx_cues": [
+    {{"sfx": "whoosh.wav", "time": 0.0, "volume": 0.30}}
+  ]
+}}
+
+Rules:
+- Split the {total_duration:.2f}s timeline cleanly into EXACTLY {part_count} contiguous parts covering 0.0s to {total_duration:.2f}s with NO gaps and NO overlaps.
+- ZERO subtitles or verbatim spoken-word captions on screen. Show only crisp conceptual labels, round hypothetical numbers (per DATA_RULE.md), diagrams, graphs, timelines, and icons.
+- Every icon in `icons` MUST be from the valid SVG icons list.
+- Every sfx in `sfx_cues` MUST be from the valid SFX list, with 0 <= time <= {total_duration:.2f} and volume between 0.18 and 0.40 (tasteful, ~18-35 cues total across the whole video).
+"""
+
+    plan: dict[str, Any] = {}
+    for plan_attempt in range(1, 3):
+        plan_json_str = client.generate(
+            f"Scene Plan + SFX Cues (attempt {plan_attempt})",
+            plan_system,
+            plan_user,
+            expect="json",
+        )
+        candidate_plan = json.loads(plan_json_str)
+        cand_parts = candidate_plan.get("parts") or []
+        if (
+            isinstance(cand_parts, list)
+            and len(cand_parts) >= 1
+            and all(isinstance(p, dict) and "start_sec" in p and "end_sec" in p for p in cand_parts)
+        ):
+            plan = candidate_plan
+            break
+        print(f"[warn] Plan validation failed on attempt {plan_attempt}, retrying...", file=sys.stderr, flush=True)
+    if not plan:
+        raise RuntimeError("scenes_plan.json failed validation after retries.")
+
+    (out_dir / "scenes_plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    raw_cues = plan.get("sfx_cues") or []
+    clean_cues = [
+        {
+            "sfx": c["sfx"],
+            "time": round(float(c["time"]), 3),
+            "volume": round(max(0.05, min(0.8, float(c.get("volume", 0.30)))), 2),
+        }
+        for c in raw_cues
+        if isinstance(c, dict) and c.get("sfx") in valid_sfx and 0 <= float(c.get("time", -1)) <= total_duration
+    ]
+    (out_dir / "sfx_cues.json").write_text(
+        json.dumps({"episode": out_dir.name, "cues": clean_cues}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    parts = plan.get("parts") or []
+    if len(parts) != part_count:
+        print(f"[info] Adjusting part_count from {part_count} to {len(parts)} per plan", flush=True)
+        part_count = len(parts)
+    if part_count < 1:
+        raise RuntimeError("scenes_plan.json returned 0 parts.")
+
+    # ------------------------------------------------------------------
+    # STEP 2: Generate common.py + part_1..part_N (ManimCE Code)
+    # ------------------------------------------------------------------
+    code_system = (
+        "You are a senior Manim Community Edition (ManimCE v0.22+) animation engineer.\n"
+        "Strictly follow AGENTS.md, DATA_RULE.md, and manimce-best-practices.\n"
+        "Write clean, bug-free Python code that renders at 1080p60 with zero overlapping mobjects and exact timestamp sync.\n"
+        "Keep mobject counts modest (<200 objects per section; avoid 1000-dot loops or massive pixel grids) for fast, reliable 1080p60 rendering."
+    )
+
+    common_prompt = f"""Write ONLY the complete Python file `common.py` for our ManimCE scene bundle.
+
+=== AGENTS.md ===
+{ctx['agents_md']}
+
+=== SKILL: manimce-best-practices ===
+{ctx['manimce_skill']}
+
+{ctx['manimce_rules']}
+
+=== VALID ASSETS ===
+- Fonts: "Inter" (EN/numbers/₹) and "Noto Sans Devanagari" (Hindi)
+- Valid SVG icons in assets/icons/: {ctx['icons']}
+
+Requirements for `common.py`:
+1. Start with `from __future__ import annotations`, `from pathlib import Path`, `from manim import *`.
+2. Resolve `ASSETS_DIR` dynamically by walking upward from `Path(__file__).resolve()` until `(p / "assets").is_dir()` is found, with `ICONS_DIR = ASSETS_DIR / "icons"`.
+3. Define clean modern dark fintech color constants: `BG`, `CARD`, `BORDER`, `TEXT_MAIN`, `TEXT_MUTED`, `ACCENT_BLUE`, `ACCENT_GREEN`, `ACCENT_RED`, `ACCENT_AMBER`, `ACCENT_PURPLE`.
+4. Define `FONT_EN = "Inter"` and `FONT_HI = "Noto Sans Devanagari"`.
+5. Define `sync_to(scene: Scene, target_time: float) -> None`: waits `dt = target_time - scene.renderer.time` if `dt > 0.02`.
+6. Define `clear_stage(scene: Scene, run_time: float = 0.5) -> None`: clears updaters on all `scene.mobjects`, fades out visible drawable mobjects (`not isinstance(m, ValueTracker)` and `len(m.submobjects) > 0 or len(m.points) > 0`) if any exist, then calls `scene.clear()`.
+7. Define `load_icon(filename: str, height: float = 0.55, color: str = ACCENT_BLUE) -> VMobject`: loads `ICONS_DIR / filename` with `SVGMobject(str(path))`, sets `.set_fill(opacity=0)`, `.set_stroke(color=color, width=2.8)`, `.height = height`, with safe fallback `Circle(...)`.
+8. Define `txt_en(s: str, size: int = 26, color: str = TEXT_MAIN, weight=NORMAL, max_width: float | None = None) -> Text` and `txt_hi(s: str, size: int = 24, color: str = TEXT_MAIN, weight=NORMAL, max_width: float | None = None) -> Text` (scaling down to `max_width` if provided and exceeded).
+9. Define `card(width: float, height: float, stroke: str = BORDER, fill: str = CARD) -> RoundedRectangle` and any helpful reusable badge/header helper.
+10. Keep it pure ManimCE (`VMobject`-safe, zero `MathTex`/`Tex` with Hindi or ₹, zero deprecated symbols).
+Output ONLY valid Python code for `common.py`.
+"""
+    common_code = client.generate("Generate common.py", code_system, common_prompt, expect="python")
+    (out_dir / "common.py").write_text(common_code + "\n", encoding="utf-8")
+
+    for idx, part in enumerate(parts, start=1):
+        p_start = float(part["start_sec"])
+        p_end = float(part["end_sec"])
+        part_prompt = f"""Write ONLY the complete Python file `part_{idx}.py` implementing Part {idx} of {part_count} ({p_start:.2f}s -> {p_end:.2f}s).
+
+=== common.py (IMPORT FROM THIS EXACT MODULE) ===
+```python
+{common_code}
+```
+
+=== FULL SCENE PLAN FOR PART {idx} ===
+{json.dumps(part, ensure_ascii=False, indent=2)}
+
+=== EXACT WHISPER TIMESTAMPS FOR PART {idx} ({p_start:.2f}s -> {p_end:.2f}s) ===
+{format_window_timestamps(ts_data, p_start, p_end)}
+
+=== VALID SVG ICONS (ONLY USE THESE FILENAMES) ===
+{ctx['icons']}
+
+=== STRICT IMPLEMENTATION RULES ===
+1. Import `from manim import *` and helpers from `common` (e.g., `from common import *`).
+2. Define `def render(scene: Scene) -> None:` as the single entry point for Part {idx}.
+3. Call `scene.play(...)`, `scene.wait(...)`, `sync_to(scene, t)`, `clear_stage(scene)` (never `self.play` — use `scene`!).
+4. Make every visual rich, clear, educational, 3b1b/fintech quality: diagrams, comparison cards, animated bars/charts (`Axes`, `axes.plot(...)`), timelines, step-by-step math/logic, arrows, highlights, and Lucide icons.
+5. Keep all objects comfortably inside `[-6.2, 6.2] x [-3.3, 3.3]` with zero overlapping text! Use `max_width` on `txt_en`/`txt_hi` whenever needed and wrap multi-line Hindi strings with `\\n`.
+6. NEVER put Devanagari Hindi or `₹` inside `MathTex()` or `Tex()`. Use `txt_hi()` / `txt_en()` instead.
+7. NEVER put non-`VMobject`s inside `VGroup()`.
+8. All `sync_to(scene, t)` timestamps MUST be monotonically increasing within `[{p_start:.2f}, {p_end:.2f}]`.
+9. Always end each section and the end of `render(scene)` by calling `clear_stage(scene)` cleanly so nothing remains on screen for the next section/part!
+10. ZERO subtitles/captions of spoken audio.
+
+Output ONLY valid Python code for `part_{idx}.py`.
+"""
+        part_code = client.generate(f"Generate part_{idx}.py", code_system, part_prompt, expect="python")
+        (out_dir / f"part_{idx}.py").write_text(part_code + "\n", encoding="utf-8")
+
+    # Write scene.py wrapper
+    scene_code = build_scene_wrapper(out_dir, args.scene_name, part_count, total_duration)
+    (out_dir / "scene.py").write_text(scene_code, encoding="utf-8")
+
+    # ------------------------------------------------------------------
+    # STEP 3 & 4: Pre-Render Audit + Fast Manim Check + Auto-Fix Loop
+    # ------------------------------------------------------------------
+    for fix_round in range(0, args.max_fix_attempts + 1):
+        audit_errors = audit_generated_bundle(
+            out_dir, args.scene_name, total_duration, valid_icons, valid_sfx
+        )
+        if audit_errors:
+            print(f"[audit] Found {len(audit_errors)} static issue(s):", file=sys.stderr, flush=True)
+            for err in audit_errors:
+                print(f"  - {err}", file=sys.stderr, flush=True)
+            failure_kind = "STATIC_AUDIT"
+            failure_details = "\n".join(audit_errors)
+        elif args.skip_render_check:
+            print("[done] Static audit passed (skip-render-check enabled).", flush=True)
+            break
+        else:
+            ok, verify_out = run_manim_check(out_dir, args.scene_name, quality=args.quality_check)
+            if ok:
+                print(f"[done] Verification render passed: {verify_out}", flush=True)
+                break
+            print(f"[verify] Manim -q{args.quality_check} failed:\n{verify_out}", file=sys.stderr, flush=True)
+            failure_kind = "MANIM_RUNTIME"
+            failure_details = verify_out
+
+        if fix_round >= args.max_fix_attempts:
+            print(
+                f"ERROR: Exhausted max auto-fix attempts ({args.max_fix_attempts}).",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+
+        # Identify relevant files currently on disk and ask Gemini 4 Hydrogen to fix
+        bundle_files = {
+            p.name: p.read_text(encoding="utf-8", errors="replace")
+            for p in sorted(out_dir.glob("*.py")) + ([out_dir / "sfx_cues.json"] if (out_dir / "sfx_cues.json").is_file() else [])
+        }
+        # Only pass referenced files (or all if small) to stay focused
+        files_block = "\n\n".join(
+            f"=== FILE: {name} ===\n```python\n{content}\n```" if name.endswith(".py")
+            else f"=== FILE: {name} ===\n```json\n{content}\n```"
+            for name, content in bundle_files.items()
+        )
+
+        fix_prompt = f"""Fix the {failure_kind} failure(s) in our ManimCE bundle.
+
+=== FAILURE TRACEBACK / ERRORS ===
+{failure_details}
+
+=== VALID SVG ICONS ===
+{ctx['icons']}
+
+=== VALID SFX FILES ===
+{ctx['sfx']}
+
+=== MANIMCE RULES REFERENCE ===
+{ctx['manimce_skill']}
+
+=== CURRENT FILES ===
+{files_block}
+
+Return ONLY a JSON object mapping ONLY the modified filename(s) to their COMPLETE fixed file contents:
+{{
+  "files": {{
+    "part_2.py": "...complete fixed file content..."
+  }},
+  "explanation": "Brief root-cause summary"
+}}
+
+Important:
+- Return the ENTIRE file content for any file you modify (never partial diffs).
+- Preserve all working `sync_to` timestamps and visual quality.
+- Never alter `scene.py` class name `{args.scene_name}`.
+"""
+        fix_json = client.generate(
+            f"Auto-Fix Round {fix_round + 1}",
+            code_system + "\nOutput ONLY valid JSON.",
+            fix_prompt,
+            expect="json",
+        )
+        fix_obj = json.loads(fix_json)
+        updated_files = fix_obj.get("files") or {}
+        if not updated_files:
+            print("[warn] Auto-fix returned empty files dict.", file=sys.stderr, flush=True)
+            continue
+
+        for fname, content in updated_files.items():
+            safe_name = Path(fname).name
+            if safe_name in bundle_files or safe_name.endswith((".py", ".json")):
+                (out_dir / safe_name).write_text(str(content).rstrip() + "\n", encoding="utf-8")
+                print(f"[fix] Updated {safe_name}: {fix_obj.get('explanation', '')}", flush=True)
+
+    (out_dir / "agent_log.json").write_text(
+        json.dumps(
+            {
+                "total_api_calls": client.call_count,
+                "models": models,
+                "calls": client.history_log,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    print(f"[summary] Completed with {client.call_count} total Gemini API calls.", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

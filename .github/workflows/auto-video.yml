@@ -1,0 +1,182 @@
+name: "Auto Video Pipeline (Whisper + Hydrogen + Render)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      audio_file:
+        description: "Repo path to voiceover WAV file"
+        required: true
+        default: "assets/voice/manim_paradoxes_10min_orus.wav"
+        type: string
+      episode_name:
+        description: "Short slug for output artifacts (letters, numbers, underscore)"
+        required: true
+        default: "manim_paradoxes"
+        type: string
+      scene_name:
+        description: "Manim Scene class name"
+        required: true
+        default: "ParadoxesScene"
+        type: string
+      whisper_model:
+        description: "faster-whisper model size"
+        required: false
+        default: "medium"
+        type: choice
+        options:
+          - small
+          - medium
+          - large-v3
+      quality:
+        description: "Final Manim render quality (l=480p, m=720p, h=1080p)"
+        required: false
+        default: "h"
+        type: choice
+        options:
+          - l
+          - m
+          - h
+      thinking_level:
+        description: "Gemini 4 Hydrogen thinking level"
+        required: false
+        default: "high"
+        type: choice
+        options:
+          - high
+          - xhigh
+          - medium
+
+jobs:
+  timestamps:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify input audio exists
+        run: |
+          if [ ! -f "${{ inputs.audio_file }}" ]; then
+            echo "ERROR: Audio file not found: ${{ inputs.audio_file }}" >&2
+            exit 1
+          fi
+          ls -lh "${{ inputs.audio_file }}"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install faster-whisper and ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install --upgrade pip
+          pip install faster-whisper
+
+      - name: Extract exact word timestamps (faster-whisper)
+        run: |
+          python scripts/extract_timestamps.py \
+            --audio "${{ inputs.audio_file }}" \
+            --out "output/auto/${{ inputs.episode_name }}/timestamps.json" \
+            --model "${{ inputs.whisper_model }}" \
+            --language hi
+
+      - name: Upload timestamps artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.episode_name }}-timestamps
+          path: output/auto/${{ inputs.episode_name }}/timestamps.json
+          if-no-files-found: error
+
+  build-and-render:
+    needs: timestamps
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    container:
+      image: manimcommunity/manim:stable
+      options: --user root
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download timestamps artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.episode_name }}-timestamps
+          path: output/timestamps
+
+      - name: Register project fonts
+        run: |
+          if [ -d "assets/fonts" ] && [ "$(ls -A assets/fonts)" ]; then
+            mkdir -p ~/.local/share/fonts
+            cp assets/fonts/* ~/.local/share/fonts/
+            fc-cache -f
+          fi
+
+      - name: Run autonomous Gemini 4 Hydrogen agent (Plan + Code + Audit + Auto-Fix)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          TS_PATH=$(find output/timestamps -type f -name "timestamps.json" | head -n 1)
+          if [ -z "$TS_PATH" ] || [ ! -f "$TS_PATH" ]; then
+            echo "ERROR: timestamps.json not found in output/timestamps" >&2
+            exit 1
+          fi
+          python3 scripts/auto_manim_agent.py \
+            --timestamps "$TS_PATH" \
+            --audio "${{ inputs.audio_file }}" \
+            --out-dir "output/generated/${{ inputs.episode_name }}" \
+            --scene-name "${{ inputs.scene_name }}" \
+            --primary-model "gemini-4-hydrogen" \
+            --fallback-models "gemini-3.8-flash,gemini-3.6-flash" \
+            --thinking-level "${{ inputs.thinking_level }}" \
+            --inter-call-delay 15 \
+            --max-fix-attempts 8 \
+            --quality-check l
+
+      - name: Render final Manim scene
+        run: |
+          GEN_DIR="output/generated/${{ inputs.episode_name }}"
+          PYTHONPATH="$GEN_DIR" manim -q${{ inputs.quality }} "$GEN_DIR/scene.py" "${{ inputs.scene_name }}" --media_dir output/manim
+
+      - name: Mix voiceover and SFX into final video
+        run: |
+          GEN_DIR="output/generated/${{ inputs.episode_name }}"
+          RAW_VIDEO=$(find output/manim/videos -type f -name "${{ inputs.scene_name }}.mp4" | head -n 1)
+          if [ -z "$RAW_VIDEO" ]; then
+            RAW_VIDEO=$(find output/manim/videos -type f -name "*.mp4" | head -n 1)
+          fi
+          if [ -z "$RAW_VIDEO" ] || [ ! -f "$RAW_VIDEO" ]; then
+            echo "ERROR: Rendered Manim MP4 not found under output/manim/videos" >&2
+            exit 1
+          fi
+          echo "Raw video: $RAW_VIDEO"
+
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
+
+          python3 scripts/mix_audio.py \
+            --video "$RAW_VIDEO" \
+            --voiceover "${{ inputs.audio_file }}" \
+            --sfx-cues "$GEN_DIR/sfx_cues.json" \
+            --sfx-dir "assets/sfx" \
+            --out "output/${{ inputs.episode_name }}_final.mp4"
+
+      - name: Upload generated plan, code, and logs artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.episode_name }}-agent-bundle
+          path: output/generated/${{ inputs.episode_name }}
+
+      - name: Upload final rendered video artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.episode_name }}-video
+          path: output/${{ inputs.episode_name }}_final.mp4
+          if-no-files-found: error
