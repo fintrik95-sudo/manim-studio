@@ -28,9 +28,11 @@ def find_ffmpeg() -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Mix voiceover + SFX cues onto Manim video")
     parser.add_argument("--video", required=True, help="Input Manim MP4")
-    parser.add_argument("--voiceover", required=True, help="Input voiceover WAV")
+    parser.add_argument("--voiceover", required=True, help="Input voiceover WAV/MP3")
     parser.add_argument("--sfx-cues", default="", help="Optional JSON file of SFX cues")
     parser.add_argument("--sfx-dir", default="assets/sfx", help="Directory containing SFX WAVs")
+    parser.add_argument("--bgm", default="", help="Optional background music file (MP3/WAV)")
+    parser.add_argument("--bgm-volume", type=float, default=0.10, help="BGM volume relative to voiceover")
     parser.add_argument("--out", required=True, help="Output MP4 path")
     args = parser.parse_args()
 
@@ -62,9 +64,12 @@ def main() -> int:
                 "volume": float(cue.get("volume", 0.35)),
             })
 
+    bgm_path = Path(args.bgm) if args.bgm else None
+    has_bgm = bgm_path is not None and bgm_path.is_file()
+
     cmd = [ffmpeg_bin, "-y", "-i", str(video_path), "-i", str(voice_path)]
 
-    if not valid_cues:
+    if not valid_cues and not has_bgm:
         cmd += [
             "-map", "0:v:0",
             "-map", "1:a:0",
@@ -76,22 +81,30 @@ def main() -> int:
             str(out_path),
         ]
     else:
-        for cue in valid_cues:
-            cmd += ["-i", cue["path"]]
-
+        next_idx = 2
         filter_parts = ["[1:a]aresample=44100,volume=1.0[vo]"]
         mix_labels = ["[vo]"]
-        for i, cue in enumerate(valid_cues, start=2):
-            label = f"[s{i}]"
+
+        if has_bgm:
+            cmd += ["-stream_loop", "-1", "-i", str(bgm_path)]
+            bgm_vol = max(0.01, min(1.0, float(args.bgm_volume)))
+            filter_parts.append(f"[{next_idx}:a]aresample=44100,volume={bgm_vol:.2f}[bgm]")
+            mix_labels.append("[bgm]")
+            next_idx += 1
+
+        for cue in valid_cues:
+            cmd += ["-i", cue["path"]]
+            label = f"[s{next_idx}]"
             delay = cue["time_ms"]
             vol = cue["volume"]
             delay_filter = f",adelay={delay}:all=1" if delay > 0 else ""
-            filter_parts.append(f"[{i}:a]aresample=44100,volume={vol:.2f}{delay_filter}{label}")
+            filter_parts.append(f"[{next_idx}:a]aresample=44100,volume={vol:.2f}{delay_filter}{label}")
             mix_labels.append(label)
+            next_idx += 1
 
         mix_inputs = "".join(mix_labels)
         filter_parts.append(
-            f"{mix_inputs}amix=inputs={len(mix_labels)}:duration=longest:dropout_transition=0:normalize=0[aout]"
+            f"{mix_inputs}amix=inputs={len(mix_labels)}:duration=first:dropout_transition=0:normalize=0[aout]"
         )
 
         cmd += [
@@ -102,6 +115,7 @@ def main() -> int:
             "-c:a", "aac",
             "-b:a", "192k",
             "-movflags", "+faststart",
+            "-shortest",
             str(out_path),
         ]
 

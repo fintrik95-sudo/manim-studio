@@ -4,19 +4,29 @@ on:
   workflow_dispatch:
     inputs:
       audio_file:
-        description: "Repo path to voiceover WAV file"
+        description: "Repo path to voiceover audio file (MP3/WAV)"
         required: true
-        default: "assets/voice/manim_paradoxes_10min_orus.wav"
+        default: "episodes/sikke_ki_paheli/Sikke_Ki_Paheli_Orus_Voiceover.mp3"
+        type: string
+      brief_file:
+        description: "Optional repo path to episode brief (.docx/.md/.txt)"
+        required: false
+        default: "episodes/sikke_ki_paheli/Sikke_Ki_Paheli_Master_Brief.docx"
+        type: string
+      bgm_file:
+        description: "Optional repo path to background music file (MP3/WAV)"
+        required: false
+        default: "episodes/sikke_ki_paheli/Sikke_Ki_Paheli_BGM.mp3"
         type: string
       episode_name:
         description: "Short slug for output artifacts (letters, numbers, underscore)"
         required: true
-        default: "manim_paradoxes"
+        default: "sikke_ki_paheli"
         type: string
       scene_name:
         description: "Manim Scene class name"
         required: true
-        default: "ParadoxesScene"
+        default: "SikkeKiPaheliScene"
         type: string
       whisper_model:
         description: "faster-whisper model size"
@@ -45,6 +55,16 @@ on:
           - high
           - xhigh
           - medium
+      inter_call_delay:
+        description: "Seconds to wait after a Gemini request finishes before the next normal request"
+        required: false
+        default: "300"
+        type: string
+      error_fix_delay:
+        description: "Seconds to wait after an error before triggering auto-fix/retry"
+        required: false
+        default: "60"
+        type: string
 
 jobs:
   timestamps:
@@ -91,6 +111,7 @@ jobs:
   build-and-render:
     needs: timestamps
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     permissions:
       actions: read
       contents: read
@@ -107,6 +128,13 @@ jobs:
         with:
           name: ${{ inputs.episode_name }}-timestamps
           path: output/timestamps
+
+      - name: Ensure ffmpeg and ffprobe are installed
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq && apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
 
       - name: Register project fonts
         run: |
@@ -125,15 +153,21 @@ jobs:
             echo "ERROR: timestamps.json not found in output/timestamps" >&2
             exit 1
           fi
+          BRIEF_ARG=""
+          if [ -n "${{ inputs.brief_file }}" ] && [ -f "${{ inputs.brief_file }}" ]; then
+            BRIEF_ARG="--brief ${{ inputs.brief_file }}"
+          fi
           python3 scripts/auto_manim_agent.py \
             --timestamps "$TS_PATH" \
             --audio "${{ inputs.audio_file }}" \
+            $BRIEF_ARG \
             --out-dir "output/generated/${{ inputs.episode_name }}" \
             --scene-name "${{ inputs.scene_name }}" \
             --primary-model "gemini-4-hydrogen" \
             --fallback-models "gemini-3.8-flash,gemini-3.6-flash" \
             --thinking-level "${{ inputs.thinking_level }}" \
-            --inter-call-delay 15 \
+            --inter-call-delay "${{ inputs.inter_call_delay }}" \
+            --error-fix-delay "${{ inputs.error_fix_delay }}" \
             --max-fix-attempts 8 \
             --quality-check l
 
@@ -142,7 +176,7 @@ jobs:
           GEN_DIR="output/generated/${{ inputs.episode_name }}"
           PYTHONPATH="$GEN_DIR" manim -q${{ inputs.quality }} "$GEN_DIR/scene.py" "${{ inputs.scene_name }}" --media_dir output/manim
 
-      - name: Mix voiceover and SFX into final video
+      - name: Mix voiceover, BGM, and SFX into final video
         run: |
           GEN_DIR="output/generated/${{ inputs.episode_name }}"
           RAW_VIDEO=$(find output/manim/videos -type f -name "${{ inputs.scene_name }}.mp4" | head -n 1)
@@ -155,9 +189,9 @@ jobs:
           fi
           echo "Raw video: $RAW_VIDEO"
 
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            export DEBIAN_FRONTEND=noninteractive
-            apt-get update -qq && apt-get install -y -qq --no-install-recommends ffmpeg
+          BGM_ARG=""
+          if [ -n "${{ inputs.bgm_file }}" ] && [ -f "${{ inputs.bgm_file }}" ]; then
+            BGM_ARG="--bgm ${{ inputs.bgm_file }}"
           fi
 
           python3 scripts/mix_audio.py \
@@ -165,6 +199,7 @@ jobs:
             --voiceover "${{ inputs.audio_file }}" \
             --sfx-cues "$GEN_DIR/sfx_cues.json" \
             --sfx-dir "assets/sfx" \
+            $BGM_ARG \
             --out "output/${{ inputs.episode_name }}_final.mp4"
 
       - name: Upload generated plan, code, and logs artifact

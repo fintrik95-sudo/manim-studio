@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import math
 import os
 import re
 import shutil
@@ -21,6 +22,8 @@ import time
 import urllib.error
 import urllib.request
 import wave
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -76,9 +79,52 @@ def read_text_safe(path: Path, max_chars: int = 12000) -> str:
     return text
 
 
-def get_wav_duration(wav_path: Path) -> float:
-    with wave.open(str(wav_path), "rb") as w:
-        return w.getnframes() / float(w.getframerate())
+def get_audio_duration(audio_path: Path) -> float:
+    """Return audio duration in seconds for WAV (wave) or MP3/other (ffprobe)."""
+    if audio_path.suffix.lower() == ".wav":
+        with wave.open(str(audio_path), "rb") as w:
+            return w.getnframes() / float(w.getframerate())
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin:
+        res = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(audio_path),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return float(res.stdout.strip())
+    return 0.0
+
+
+def read_brief_text(brief_path: Path, max_chars: int = 20000) -> str:
+    """Read episode brief from .docx, .md, or .txt."""
+    if not brief_path.is_file():
+        return ""
+    if brief_path.suffix.lower() == ".docx":
+        with zipfile.ZipFile(brief_path) as zf:
+            xml_bytes = zf.read("word/document.xml")
+        root = ET.fromstring(xml_bytes)
+        paragraphs = []
+        for p in root.iter():
+            if p.tag.endswith("}p"):
+                text = "".join(t.text or "" for t in p.iter() if t.tag.endswith("}t"))
+                if text.strip():
+                    paragraphs.append(text.strip())
+        content = "\n".join(paragraphs)
+    else:
+        content = brief_path.read_text(encoding="utf-8", errors="replace")
+    if len(content) > max_chars:
+        return content[:max_chars] + "\n...[truncated]..."
+    return content
 
 
 def extract_code_or_json(raw: str, expect: str = "json") -> str:
@@ -125,22 +171,28 @@ class GeminiClient:
         api_key: str,
         models: list[str],
         thinking_level: str = "high",
-        inter_call_delay: float = 15.0,
+        inter_call_delay: float = 300.0,
+        error_fix_delay: float = 60.0,
     ) -> None:
         self.api_key = api_key
         self.models = models
         self.thinking_level = thinking_level
         self.inter_call_delay = inter_call_delay
-        self.last_call_ts = 0.0
+        self.error_fix_delay = error_fix_delay
+        self.last_call_end_ts = 0.0
         self.call_count = 0
         self.history_log: list[dict[str, Any]] = []
 
-    def _wait_rate_limit(self) -> None:
-        if self.last_call_ts > 0 and self.inter_call_delay > 0:
-            elapsed = time.monotonic() - self.last_call_ts
-            remaining = self.inter_call_delay - elapsed
+    def _wait_rate_limit(self, min_delay: float | None = None) -> None:
+        delay = self.inter_call_delay if min_delay is None else min_delay
+        if self.last_call_end_ts > 0 and delay > 0:
+            elapsed = time.monotonic() - self.last_call_end_ts
+            remaining = delay - elapsed
             if remaining > 0:
-                print(f"[rate] Waiting {remaining:.1f}s to respect 5 RPM limit...", flush=True)
+                print(
+                    f"[rate] Waiting {remaining:.1f}s after previous request finished...",
+                    flush=True,
+                )
                 time.sleep(remaining)
 
     def generate(
@@ -150,14 +202,17 @@ class GeminiClient:
         user_prompt: str,
         expect: str = "text",
         max_output_tokens: int = 65536,
+        is_error_recovery: bool = False,
     ) -> str:
         last_error: Exception | None = None
 
         for model in self.models:
             use_thinking = self.thinking_level.lower() in ("low", "medium", "high", "xhigh")
             for attempt in range(1, 5):
-                self._wait_rate_limit()
-                self.last_call_ts = time.monotonic()
+                # Normal calls wait inter_call_delay (e.g. 300s) after previous call finished.
+                # Error recovery calls already waited error_fix_delay (60s) right after the error.
+                if attempt == 1 and not is_error_recovery:
+                    self._wait_rate_limit(min_delay=self.inter_call_delay)
                 self.call_count += 1
 
                 gen_cfg: dict[str, Any] = {
@@ -240,22 +295,22 @@ class GeminiClient:
                     print(f"[warn] {last_error}", file=sys.stderr, flush=True)
                     if exc.code == 400 and use_thinking and "thinking" in body.lower():
                         use_thinking = False
+                        print(f"[rate] Waiting {self.error_fix_delay:.0f}s after error before retry...", file=sys.stderr, flush=True)
+                        time.sleep(self.error_fix_delay)
                         continue
                     if exc.code in (400, 404):
                         break  # Try next fallback model
-                    if exc.code == 429:
-                        wait_s = min(95, 25 * attempt)
-                        print(f"[rate] HTTP 429 on {model}; sleeping {wait_s}s...", file=sys.stderr, flush=True)
-                        time.sleep(wait_s)
-                        continue
-                    if exc.code >= 500:
-                        time.sleep(10 * attempt)
-                        continue
-                    break
+                    wait_s = max(self.error_fix_delay, 30 * attempt) if exc.code == 429 else self.error_fix_delay
+                    print(f"[rate] Waiting {wait_s:.0f}s after error before retry...", file=sys.stderr, flush=True)
+                    time.sleep(wait_s)
+                    continue
                 except Exception as exc:
                     last_error = exc
                     print(f"[warn] {model} attempt {attempt} failed: {exc}", file=sys.stderr, flush=True)
-                    time.sleep(8 * attempt)
+                    print(f"[rate] Waiting {self.error_fix_delay:.0f}s after error before retry...", file=sys.stderr, flush=True)
+                    time.sleep(self.error_fix_delay)
+                finally:
+                    self.last_call_end_ts = time.monotonic()
 
         raise RuntimeError(f"All models failed for '{purpose}'. Last error: {last_error}")
 
@@ -519,13 +574,15 @@ class {scene_name}(Scene):
 def main() -> int:
     parser = argparse.ArgumentParser(description="Autonomous Gemini 4 Hydrogen Manim Video Agent")
     parser.add_argument("--timestamps", required=True, help="Path to Whisper timestamps.json")
-    parser.add_argument("--audio", required=True, help="Path to voiceover WAV file")
+    parser.add_argument("--audio", required=True, help="Path to voiceover audio file (WAV/MP3)")
+    parser.add_argument("--brief", default="", help="Optional path to episode brief (.docx/.md/.txt)")
     parser.add_argument("--out-dir", required=True, help="Directory for generated Manim files")
     parser.add_argument("--scene-name", default="AutoExplainerScene", help="Target Manim Scene class name")
     parser.add_argument("--primary-model", default="gemini-4-hydrogen", help="Primary Gemini model ID")
     parser.add_argument("--fallback-models", default="gemini-3.8-flash,gemini-3.6-flash", help="Comma-separated fallback models")
     parser.add_argument("--thinking-level", default="high", help="Thinking level (low/medium/high/xhigh)")
-    parser.add_argument("--inter-call-delay", type=float, default=15.0, help="Seconds between API calls")
+    parser.add_argument("--inter-call-delay", type=float, default=300.0, help="Seconds after request finishes before next normal call")
+    parser.add_argument("--error-fix-delay", type=float, default=60.0, help="Seconds after an error before triggering fix/retry")
     parser.add_argument("--max-fix-attempts", type=int, default=8, help="Max auto-fix attempts on errors")
     parser.add_argument("--quality-check", default="l", help="Manim quality flag for verification check")
     parser.add_argument("--skip-render-check", action="store_true", help="Skip manim -ql execution check")
@@ -545,17 +602,26 @@ def main() -> int:
         print(f"ERROR: timestamps.json not found: {ts_path}", file=sys.stderr)
         return 1
     if not audio_path.is_file():
-        print(f"ERROR: audio WAV not found: {audio_path}", file=sys.stderr)
+        print(f"ERROR: audio file not found: {audio_path}", file=sys.stderr)
         return 1
+
+    brief_text = ""
+    if args.brief:
+        brief_path = Path(args.brief).resolve()
+        if brief_path.is_file():
+            brief_text = read_brief_text(brief_path)
+            print(f"[info] Loaded episode brief ({len(brief_text)} chars): {brief_path.name}", flush=True)
+        else:
+            print(f"[warn] Brief file not found, continuing without brief: {brief_path}", file=sys.stderr, flush=True)
 
     repo_root = find_repo_root(Path(__file__).resolve().parent)
     ctx = load_project_context(repo_root)
     ts_data = json.loads(ts_path.read_text(encoding="utf-8"))
-    wav_dur = get_wav_duration(audio_path)
-    ts_dur = float(ts_data.get("duration") or wav_dur)
-    total_duration = max(wav_dur, ts_dur)
+    audio_dur = get_audio_duration(audio_path)
+    ts_dur = float(ts_data.get("duration") or audio_dur)
+    total_duration = max(audio_dur, ts_dur)
     print(
-        f"[info] Audio duration={wav_dur:.2f}s, timestamps duration={ts_dur:.2f}s, "
+        f"[info] Audio duration={audio_dur:.2f}s, timestamps duration={ts_dur:.2f}s, "
         f"segments={len(ts_data.get('segments', []))}, words={ts_data.get('word_count')}",
         flush=True,
     )
@@ -568,11 +634,12 @@ def main() -> int:
         models=models,
         thinking_level=args.thinking_level,
         inter_call_delay=args.inter_call_delay,
+        error_fix_delay=args.error_fix_delay,
     )
 
     valid_icons = set(ctx["icons"])
     valid_sfx = set(ctx["sfx"])
-    part_count = max(1, min(4, round(total_duration / 220.0)))
+    part_count = max(1, min(4, math.ceil(total_duration / 200.0)))
 
     # ------------------------------------------------------------------
     # STEP 1: Architect / Scene Plan + SFX Cues (Call 1)
@@ -600,7 +667,7 @@ def main() -> int:
 - Valid SVG icons in assets/icons/ (ONLY use filenames from this exact list): {ctx['icons']}
 - Valid SFX files in assets/sfx/ (ONLY use filenames from this exact list): {ctx['sfx']}
 
-=== AUDIO TIMELINE ({total_duration:.2f} seconds total) ===
+{f"=== EPISODE MASTER BRIEF ==={chr(10)}{brief_text}{chr(10)}" if brief_text else ""}=== AUDIO TIMELINE ({total_duration:.2f} seconds total) ===
 {format_segments_summary(ts_data)}
 
 === OUTPUT JSON SCHEMA ===
@@ -711,10 +778,10 @@ Rules:
 - Fonts: "Inter" (EN/numbers/₹) and "Noto Sans Devanagari" (Hindi)
 - Valid SVG icons in assets/icons/: {ctx['icons']}
 
-Requirements for `common.py`:
+{f"=== EPISODE MASTER BRIEF (PRIORITIZE ITS COLORS/STYLE IF SPECIFIED) ==={chr(10)}{brief_text}{chr(10)}" if brief_text else ""}Requirements for `common.py`:
 1. Start with `from __future__ import annotations`, `from pathlib import Path`, `from manim import *`.
 2. Resolve `ASSETS_DIR` dynamically by walking upward from `Path(__file__).resolve()` until `(p / "assets").is_dir()` is found, with `ICONS_DIR = ASSETS_DIR / "icons"`.
-3. Define clean modern dark fintech color constants: `BG`, `CARD`, `BORDER`, `TEXT_MAIN`, `TEXT_MUTED`, `ACCENT_BLUE`, `ACCENT_GREEN`, `ACCENT_RED`, `ACCENT_AMBER`, `ACCENT_PURPLE`.
+3. Define color constants `BG`, `CARD`, `BORDER`, `TEXT_MAIN`, `TEXT_MUTED`, `ACCENT_BLUE`, `ACCENT_GREEN`, `ACCENT_RED`, `ACCENT_AMBER`, `ACCENT_PURPLE` (matching the Episode Master Brief's palette/theme if specified, otherwise clean modern dark fintech colors).
 4. Define `FONT_EN = "Inter"` and `FONT_HI = "Noto Sans Devanagari"`.
 5. Define `sync_to(scene: Scene, target_time: float) -> None`: waits `dt = target_time - scene.renderer.time` if `dt > 0.02`.
 6. Define `clear_stage(scene: Scene, run_time: float = 0.5) -> None`: clears updaters on all `scene.mobjects`, fades out visible drawable mobjects (`not isinstance(m, ValueTracker)` and `len(m.submobjects) > 0 or len(m.points) > 0`) if any exist, then calls `scene.clear()`.
@@ -740,7 +807,7 @@ Output ONLY valid Python code for `common.py`.
 === FULL SCENE PLAN FOR PART {idx} ===
 {json.dumps(part, ensure_ascii=False, indent=2)}
 
-=== EXACT WHISPER TIMESTAMPS FOR PART {idx} ({p_start:.2f}s -> {p_end:.2f}s) ===
+{f"=== EPISODE MASTER BRIEF ==={chr(10)}{brief_text}{chr(10)}" if brief_text else ""}=== EXACT WHISPER TIMESTAMPS FOR PART {idx} ({p_start:.2f}s -> {p_end:.2f}s) ===
 {format_window_timestamps(ts_data, p_start, p_end)}
 
 === VALID SVG ICONS (ONLY USE THESE FILENAMES) ===
@@ -800,6 +867,13 @@ Output ONLY valid Python code for `part_{idx}.py`.
             )
             return 1
 
+        if args.error_fix_delay > 0:
+            print(
+                f"[rate] Error detected ({failure_kind}). Waiting {args.error_fix_delay:.0f}s before auto-fix...",
+                flush=True,
+            )
+            time.sleep(args.error_fix_delay)
+
         # Identify relevant files currently on disk and ask Gemini 4 Hydrogen to fix
         bundle_files = {
             p.name: p.read_text(encoding="utf-8", errors="replace")
@@ -847,6 +921,7 @@ Important:
             code_system + "\nOutput ONLY valid JSON.",
             fix_prompt,
             expect="json",
+            is_error_recovery=True,
         )
         fix_obj = json.loads(fix_json)
         updated_files = fix_obj.get("files") or {}
