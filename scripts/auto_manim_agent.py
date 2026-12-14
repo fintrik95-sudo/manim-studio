@@ -401,7 +401,7 @@ def audit_python_file(
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             val = node.value.strip()
-            if val.endswith(".svg"):
+            if val.endswith(".svg") and len(val) > 4:
                 icon_name = Path(val).name
                 if icon_name not in valid_icons:
                     errors.append(
@@ -611,7 +611,9 @@ def main() -> int:
     parser.add_argument("--scene-name", default="AutoExplainerScene", help="Target Manim Scene class name")
     parser.add_argument("--primary-model", default="gemini-4-hydrogen", help="Primary Gemini model ID")
     parser.add_argument("--fallback-models", default="gemini-3.8-flash,gemini-3.6-flash", help="Comma-separated fallback models")
+    parser.add_argument("--fix-models", default="gemini-3.8-flash,gemini-3.6-flash", help="Comma-separated models for error auto-fix")
     parser.add_argument("--thinking-level", default="high", help="Thinking level (low/medium/high/xhigh)")
+    parser.add_argument("--fix-thinking-level", default="high", help="Thinking level for error auto-fix")
     parser.add_argument("--inter-call-delay", type=float, default=300.0, help="Seconds after request finishes before next normal call")
     parser.add_argument("--error-fix-delay", type=float, default=60.0, help="Seconds after an error before triggering fix/retry")
     parser.add_argument("--max-fix-attempts", type=int, default=8, help="Max auto-fix attempts on errors")
@@ -622,7 +624,7 @@ def main() -> int:
     parser.add_argument(
         "--step",
         default="all",
-        choices=["all", "common", "part", "finalize"],
+        choices=["all", "common", "part", "finalize", "hydrogen-audit", "fix-render"],
         help="Run full pipeline or a single step (for split jobs with external wait timers)",
     )
     parser.add_argument("--part-index", type=int, default=1, help="1-based part index when --step part is used")
@@ -670,10 +672,19 @@ def main() -> int:
     models = [args.primary_model.strip()] + [
         m.strip() for m in args.fallback_models.split(",") if m.strip()
     ]
+    fix_models = [m.strip() for m in args.fix_models.split(",") if m.strip()] or models
     client = GeminiClient(
         api_key=api_key,
         models=models,
         thinking_level=args.thinking_level,
+        inter_call_delay=args.inter_call_delay,
+        error_fix_delay=args.error_fix_delay,
+        max_model_attempts=args.max_model_attempts,
+    )
+    fix_client = GeminiClient(
+        api_key=api_key,
+        models=fix_models,
+        thinking_level=args.fix_thinking_level,
         inter_call_delay=args.inter_call_delay,
         error_fix_delay=args.error_fix_delay,
         max_model_attempts=args.max_model_attempts,
@@ -833,18 +844,70 @@ Rules:
                 prev_calls = json.loads(log_path.read_text(encoding="utf-8")).get("calls", [])
             except Exception:
                 prev_calls = []
-        all_calls = prev_calls + client.history_log
+        all_calls = prev_calls + client.history_log + fix_client.history_log
         log_path.write_text(
             json.dumps(
                 {
                     "total_api_calls": len(all_calls),
                     "models": models,
+                    "fix_models": fix_models,
                     "calls": all_calls,
                 },
                 indent=2,
             ),
             encoding="utf-8",
         )
+
+    def run_single_file_fix(target_file: Path, errors_list: list[str]) -> list[str]:
+        """Use fix_client (flash) to resolve static errors on one file after error_fix_delay."""
+        cur_errs = errors_list
+        for round_idx in range(1, args.max_fix_attempts + 1):
+            if not cur_errs:
+                break
+            if args.error_fix_delay > 0:
+                print(
+                    f"[rate] Error detected in {target_file.name}. Waiting {args.error_fix_delay:.0f}s before auto-fix...",
+                    flush=True,
+                )
+                time.sleep(args.error_fix_delay)
+            fix_prompt = f"""Fix the static audit error(s) in `{target_file.name}`.
+
+=== ERRORS ===
+{chr(10).join(cur_errs)}
+
+=== VALID SVG ICONS ===
+{ctx['icons']}
+
+=== MANIMCE RULES REFERENCE ===
+{ctx['manimce_skill']}
+
+=== CURRENT {target_file.name} ===
+```python
+{target_file.read_text(encoding="utf-8", errors="replace")}
+```
+
+Return ONLY a JSON object:
+{{
+  "files": {{
+    "{target_file.name}": "...complete fixed file content..."
+  }},
+  "explanation": "Brief root-cause summary"
+}}
+"""
+            fix_json = fix_client.generate(
+                f"Auto-Fix {target_file.name} (Round {round_idx})",
+                "You are a senior ManimCE engineer. Output ONLY valid JSON.",
+                fix_prompt,
+                expect="json",
+                is_error_recovery=True,
+            )
+            fix_obj = json.loads(fix_json)
+            updated = (fix_obj.get("files") or {}).get(target_file.name)
+            if updated:
+                target_file.write_text(str(updated).rstrip() + "\n", encoding="utf-8")
+                print(f"[fix] Updated {target_file.name}: {fix_obj.get('explanation', '')}", flush=True)
+            cur_errs = audit_python_file(target_file, args.scene_name, total_duration, valid_icons)
+        return cur_errs
 
     if args.plan_only:
         flush_agent_log()
@@ -915,6 +978,8 @@ Output ONLY valid Python code for `common.py`.
         common_path = out_dir / "common.py"
         common_path.write_text(common_code + "\n", encoding="utf-8")
         common_errs = audit_python_file(common_path, args.scene_name, total_duration, valid_icons)
+        if common_errs and args.step == "common" and args.max_fix_attempts > 0:
+            common_errs = run_single_file_fix(common_path, common_errs)
         if common_errs:
             print("[audit] common.py static issues:", file=sys.stderr, flush=True)
             for e in common_errs:
@@ -924,14 +989,16 @@ Output ONLY valid Python code for `common.py`.
                 return 1
         if args.step == "common":
             flush_agent_log()
-            print(f"[done] Step 'common' complete ({client.call_count} API call).", flush=True)
+            print(f"[done] Step 'common' complete ({client.call_count + fix_client.call_count} API call(s)).", flush=True)
             return 0
-    else:
+    elif args.step in ("part",):
         common_path = out_dir / "common.py"
         if not common_path.is_file():
             print(f"ERROR: common.py not found in {out_dir} for step '{args.step}'", file=sys.stderr)
             return 1
         common_code = common_path.read_text(encoding="utf-8")
+    else:
+        common_code = (out_dir / "common.py").read_text(encoding="utf-8") if (out_dir / "common.py").is_file() else ""
 
     def generate_one_part(idx: int) -> None:
         part = parts[idx - 1]
@@ -976,23 +1043,93 @@ Output ONLY valid Python code for `part_{idx}.py`.
             print(f"ERROR: --part-index {args.part_index} out of range [1, {part_count}]", file=sys.stderr)
             return 1
         generate_one_part(args.part_index)
-        part_errs = audit_python_file(out_dir / f"part_{args.part_index}.py", args.scene_name, total_duration, valid_icons)
+        part_path = out_dir / f"part_{args.part_index}.py"
+        part_errs = audit_python_file(part_path, args.scene_name, total_duration, valid_icons)
+        if part_errs and args.max_fix_attempts > 0:
+            part_errs = run_single_file_fix(part_path, part_errs)
         flush_agent_log()
         if part_errs:
             print(f"[audit] part_{args.part_index}.py static issues:", file=sys.stderr, flush=True)
             for e in part_errs:
                 print(f"  - {e}", file=sys.stderr, flush=True)
             return 1
-        print(f"[done] Step 'part_{args.part_index}' complete ({client.call_count} API call).", flush=True)
+        print(f"[done] Step 'part_{args.part_index}' complete ({client.call_count + fix_client.call_count} API call(s)).", flush=True)
+        return 0
+
+    if args.step == "hydrogen-audit":
+        bundle_files = {
+            p.name: p.read_text(encoding="utf-8", errors="replace")
+            for p in sorted(out_dir.glob("*.py"))
+            if p.name != "scene.py"
+        }
+        files_block = "\n\n".join(
+            f"=== FILE: {name} ===\n```python\n{content}\n```"
+            for name, content in bundle_files.items()
+        )
+        audit_prompt = f"""Perform a final holistic quality, visual polish, and overlap audit of our generated ManimCE code against the approved scene plan.
+
+=== APPROVED SCENE PLAN ===
+{json.dumps(plan, ensure_ascii=False, indent=2)}
+
+=== GENERATED CODE ===
+{files_block}
+
+Check carefully:
+1. No element should overlap with any other element.
+2. Check if any visual looks weak, plain, cramped, or misaligned with the narration/plan — if something can look noticeably cleaner and better, improve it.
+3. Check for any subtle runtime risks (empty strings scaled, missing imports, ValueTracker inside VGroup, non-monotonic sync_to, leftover mobjects not cleared by clear_stage).
+
+If everything is already great, return `{{"files": {{}}, "explanation": "No changes needed"}}`.
+If improvements are needed, return ONLY a JSON object mapping ONLY modified filename(s) to their COMPLETE improved Python file contents:
+{{
+  "files": {{
+    "part_2.py": "...complete improved file content..."
+  }},
+  "explanation": "Brief summary of visual/quality improvements"
+}}
+"""
+        hydrogen_only = GeminiClient(
+            api_key=api_key,
+            models=[args.primary_model.strip()],
+            thinking_level=args.thinking_level,
+            inter_call_delay=0.0,
+            error_fix_delay=0.0,
+            max_model_attempts=1,
+        )
+        try:
+            audit_json = hydrogen_only.generate(
+                "Final Hydrogen Quality & Overlap Audit",
+                code_system + "\nOutput ONLY valid JSON.",
+                audit_prompt,
+                expect="json",
+            )
+            audit_obj = json.loads(audit_json)
+            for fname, content in (audit_obj.get("files") or {}).items():
+                safe_name = Path(fname).name
+                if safe_name in bundle_files:
+                    target = out_dir / safe_name
+                    backup = target.read_text(encoding="utf-8", errors="replace")
+                    target.write_text(str(content).rstrip() + "\n", encoding="utf-8")
+                    errs = audit_python_file(target, args.scene_name, total_duration, valid_icons)
+                    if errs:
+                        print(f"[warn] Reverting Hydrogen audit edit to {safe_name} due to static issues: {errs}", file=sys.stderr, flush=True)
+                        target.write_text(backup, encoding="utf-8")
+                    else:
+                        print(f"[audit] Improved {safe_name}: {audit_obj.get('explanation', '')}", flush=True)
+            client.history_log.extend(hydrogen_only.history_log)
+            flush_agent_log()
+        except Exception as exc:
+            print(f"[info] Skipping optional Hydrogen audit (unavailable/quota exhausted): {exc}", flush=True)
         return 0
 
     if args.step == "all":
         for idx in range(1, part_count + 1):
             generate_one_part(idx)
 
-    # Write scene.py wrapper
-    scene_code = build_scene_wrapper(out_dir, args.scene_name, part_count, total_duration)
-    (out_dir / "scene.py").write_text(scene_code, encoding="utf-8")
+    # Write scene.py wrapper (if not fix-render)
+    if args.step != "fix-render":
+        scene_code = build_scene_wrapper(out_dir, args.scene_name, part_count, total_duration)
+        (out_dir / "scene.py").write_text(scene_code, encoding="utf-8")
 
     if args.step == "finalize":
         audit_errors = audit_generated_bundle(
@@ -1007,8 +1144,9 @@ Output ONLY valid Python code for `part_{idx}.py`.
         return 0
 
     # ------------------------------------------------------------------
-    # STEP 3 & 4: Pre-Render Audit + Fast Manim Check + Auto-Fix Loop
+    # STEP 3 & 4: Pre-Render Audit + Manim Check + Auto-Fix Loop (fix_client)
     # ------------------------------------------------------------------
+    check_quality = args.quality if False else args.quality_check
     for fix_round in range(0, args.max_fix_attempts + 1):
         audit_errors = audit_generated_bundle(
             out_dir, args.scene_name, total_duration, valid_icons, valid_sfx
@@ -1023,11 +1161,11 @@ Output ONLY valid Python code for `part_{idx}.py`.
             print("[done] Static audit passed (skip-render-check enabled).", flush=True)
             break
         else:
-            ok, verify_out = run_manim_check(out_dir, args.scene_name, quality=args.quality_check)
+            ok, verify_out = run_manim_check(out_dir, args.scene_name, quality=check_quality)
             if ok:
                 print(f"[done] Verification render passed: {verify_out}", flush=True)
                 break
-            print(f"[verify] Manim -q{args.quality_check} failed:\n{verify_out}", file=sys.stderr, flush=True)
+            print(f"[verify] Manim -q{check_quality} failed:\n{verify_out}", file=sys.stderr, flush=True)
             failure_kind = "MANIM_RUNTIME"
             failure_details = verify_out
 
@@ -1037,6 +1175,7 @@ Output ONLY valid Python code for `part_{idx}.py`.
                 file=sys.stderr,
                 flush=True,
             )
+            flush_agent_log()
             return 1
 
         if args.error_fix_delay > 0:
@@ -1046,12 +1185,11 @@ Output ONLY valid Python code for `part_{idx}.py`.
             )
             time.sleep(args.error_fix_delay)
 
-        # Identify relevant files currently on disk and ask Gemini 4 Hydrogen to fix
+        # Identify relevant files currently on disk and ask fix_client (flash) to fix
         bundle_files = {
             p.name: p.read_text(encoding="utf-8", errors="replace")
             for p in sorted(out_dir.glob("*.py")) + ([out_dir / "sfx_cues.json"] if (out_dir / "sfx_cues.json").is_file() else [])
         }
-        # Only pass referenced files (or all if small) to stay focused
         files_block = "\n\n".join(
             f"=== FILE: {name} ===\n```python\n{content}\n```" if name.endswith(".py")
             else f"=== FILE: {name} ===\n```json\n{content}\n```"
@@ -1088,7 +1226,7 @@ Important:
 - Preserve all working `sync_to` timestamps and visual quality.
 - Never alter `scene.py` class name `{args.scene_name}`.
 """
-        fix_json = client.generate(
+        fix_json = fix_client.generate(
             f"Auto-Fix Round {fix_round + 1}",
             code_system + "\nOutput ONLY valid JSON.",
             fix_prompt,
@@ -1107,18 +1245,8 @@ Important:
                 (out_dir / safe_name).write_text(str(content).rstrip() + "\n", encoding="utf-8")
                 print(f"[fix] Updated {safe_name}: {fix_obj.get('explanation', '')}", flush=True)
 
-    (out_dir / "agent_log.json").write_text(
-        json.dumps(
-            {
-                "total_api_calls": client.call_count,
-                "models": models,
-                "calls": client.history_log,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    print(f"[summary] Completed with {client.call_count} total Gemini API calls.", flush=True)
+    flush_agent_log()
+    print(f"[summary] Completed with {client.call_count + fix_client.call_count} total Gemini API calls.", flush=True)
     return 0
 
 

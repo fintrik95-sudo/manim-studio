@@ -75,6 +75,8 @@ jobs:
           mkdir -p output/timestamps "output/generated/${{ inputs.episode_name }}"
           gh run download "${{ inputs.timestamps_run_id }}" -n "${{ inputs.timestamps_artifact_name }}" -D output/timestamps
           gh run download "${{ inputs.plan_run_id }}" -n "${{ inputs.plan_artifact_name }}" -D "output/generated/${{ inputs.episode_name }}"
+          TS_PATH=$(find output/timestamps -type f -name "timestamps.json" | head -n 1)
+          cp "$TS_PATH" "output/generated/${{ inputs.episode_name }}/timestamps.json"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -85,26 +87,29 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          TS_PATH=$(find output/timestamps -type f -name "timestamps.json" | head -n 1)
+          GEN_DIR="output/generated/${{ inputs.episode_name }}"
           python3 scripts/auto_manim_agent.py \
-            --timestamps "$TS_PATH" \
+            --timestamps "$GEN_DIR/timestamps.json" \
             --audio "${{ inputs.audio_file }}" \
-            --plan-file "output/generated/${{ inputs.episode_name }}/scenes_plan.json" \
-            --out-dir "output/generated/${{ inputs.episode_name }}" \
+            --plan-file "$GEN_DIR/scenes_plan.json" \
+            --out-dir "$GEN_DIR" \
             --scene-name "${{ inputs.scene_name }}" \
             --primary-model "gemini-4-hydrogen" \
             --fallback-models "gemini-3.8-flash,gemini-3.6-flash" \
+            --fix-models "gemini-3.8-flash,gemini-3.6-flash" \
             --thinking-level "${{ inputs.thinking_level }}" \
+            --fix-thinking-level "high" \
             --max-model-attempts 2 \
-            --max-fix-attempts 0 \
+            --max-fix-attempts 2 \
+            --error-fix-delay 60 \
             --step common
 
       - name: Upload bundle after common.py
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.episode_name }}-step1
           path: output/generated/${{ inputs.episode_name }}
-          if-no-files-found: error
 
   gen_part_1:
     needs: gen_common
@@ -117,13 +122,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Download timestamps and step1 bundle
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p output/timestamps
-          gh run download "${{ inputs.timestamps_run_id }}" -n "${{ inputs.timestamps_artifact_name }}" -D output/timestamps
 
       - name: Download step1 bundle
         uses: actions/download-artifact@v4
@@ -140,18 +138,21 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          TS_PATH=$(find output/timestamps -type f -name "timestamps.json" | head -n 1)
+          GEN_DIR="output/generated/${{ inputs.episode_name }}"
           python3 scripts/auto_manim_agent.py \
-            --timestamps "$TS_PATH" \
+            --timestamps "$GEN_DIR/timestamps.json" \
             --audio "${{ inputs.audio_file }}" \
-            --plan-file "output/generated/${{ inputs.episode_name }}/scenes_plan.json" \
-            --out-dir "output/generated/${{ inputs.episode_name }}" \
+            --plan-file "$GEN_DIR/scenes_plan.json" \
+            --out-dir "$GEN_DIR" \
             --scene-name "${{ inputs.scene_name }}" \
             --primary-model "gemini-4-hydrogen" \
             --fallback-models "gemini-3.8-flash,gemini-3.6-flash" \
+            --fix-models "gemini-3.8-flash,gemini-3.6-flash" \
             --thinking-level "${{ inputs.thinking_level }}" \
+            --fix-thinking-level "high" \
             --max-model-attempts 2 \
-            --max-fix-attempts 0 \
+            --max-fix-attempts 2 \
+            --error-fix-delay 60 \
             --step part \
             --part-index 1
 
@@ -174,13 +175,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download timestamps
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p output/timestamps
-          gh run download "${{ inputs.timestamps_run_id }}" -n "${{ inputs.timestamps_artifact_name }}" -D output/timestamps
-
       - name: Download step2 bundle
         uses: actions/download-artifact@v4
         with:
@@ -196,18 +190,21 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          TS_PATH=$(find output/timestamps -type f -name "timestamps.json" | head -n 1)
+          GEN_DIR="output/generated/${{ inputs.episode_name }}"
           python3 scripts/auto_manim_agent.py \
-            --timestamps "$TS_PATH" \
+            --timestamps "$GEN_DIR/timestamps.json" \
             --audio "${{ inputs.audio_file }}" \
-            --plan-file "output/generated/${{ inputs.episode_name }}/scenes_plan.json" \
-            --out-dir "output/generated/${{ inputs.episode_name }}" \
+            --plan-file "$GEN_DIR/scenes_plan.json" \
+            --out-dir "$GEN_DIR" \
             --scene-name "${{ inputs.scene_name }}" \
             --primary-model "gemini-4-hydrogen" \
             --fallback-models "gemini-3.8-flash,gemini-3.6-flash" \
+            --fix-models "gemini-3.8-flash,gemini-3.6-flash" \
             --thinking-level "${{ inputs.thinking_level }}" \
+            --fix-thinking-level "high" \
             --max-model-attempts 2 \
-            --max-fix-attempts 0 \
+            --max-fix-attempts 2 \
+            --error-fix-delay 60 \
             --step part \
             --part-index 2
 
@@ -230,13 +227,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download timestamps
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p output/timestamps
-          gh run download "${{ inputs.timestamps_run_id }}" -n "${{ inputs.timestamps_artifact_name }}" -D output/timestamps
-
       - name: Download step3 bundle
         uses: actions/download-artifact@v4
         with:
@@ -252,30 +242,86 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          TS_PATH=$(find output/timestamps -type f -name "timestamps.json" | head -n 1)
+          GEN_DIR="output/generated/${{ inputs.episode_name }}"
           python3 scripts/auto_manim_agent.py \
-            --timestamps "$TS_PATH" \
+            --timestamps "$GEN_DIR/timestamps.json" \
             --audio "${{ inputs.audio_file }}" \
-            --plan-file "output/generated/${{ inputs.episode_name }}/scenes_plan.json" \
-            --out-dir "output/generated/${{ inputs.episode_name }}" \
+            --plan-file "$GEN_DIR/scenes_plan.json" \
+            --out-dir "$GEN_DIR" \
             --scene-name "${{ inputs.scene_name }}" \
             --primary-model "gemini-4-hydrogen" \
             --fallback-models "gemini-3.8-flash,gemini-3.6-flash" \
+            --fix-models "gemini-3.8-flash,gemini-3.6-flash" \
             --thinking-level "${{ inputs.thinking_level }}" \
+            --fix-thinking-level "high" \
             --max-model-attempts 2 \
-            --max-fix-attempts 0 \
+            --max-fix-attempts 2 \
+            --error-fix-delay 60 \
             --step part \
             --part-index 3
 
           python3 scripts/auto_manim_agent.py \
-            --timestamps "$TS_PATH" \
+            --timestamps "$GEN_DIR/timestamps.json" \
             --audio "${{ inputs.audio_file }}" \
-            --plan-file "output/generated/${{ inputs.episode_name }}/scenes_plan.json" \
-            --out-dir "output/generated/${{ inputs.episode_name }}" \
+            --plan-file "$GEN_DIR/scenes_plan.json" \
+            --out-dir "$GEN_DIR" \
             --scene-name "${{ inputs.scene_name }}" \
             --step finalize
 
-      - name: Upload finalized bundle
+      - name: Upload bundle after part_3.py
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.episode_name }}-step4
+          path: output/generated/${{ inputs.episode_name }}
+
+  hydrogen_audit:
+    needs: gen_part_3
+    environment: gap-5min
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download step4 bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.episode_name }}-step4
+          path: output/generated/${{ inputs.episode_name }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Optional Final Hydrogen Quality & Overlap Audit
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          GEN_DIR="output/generated/${{ inputs.episode_name }}"
+          python3 scripts/auto_manim_agent.py \
+            --timestamps "$GEN_DIR/timestamps.json" \
+            --audio "${{ inputs.audio_file }}" \
+            --plan-file "$GEN_DIR/scenes_plan.json" \
+            --out-dir "$GEN_DIR" \
+            --scene-name "${{ inputs.scene_name }}" \
+            --primary-model "gemini-4-hydrogen" \
+            --thinking-level "${{ inputs.thinking_level }}" \
+            --step hydrogen-audit
+
+          python3 scripts/auto_manim_agent.py \
+            --timestamps "$GEN_DIR/timestamps.json" \
+            --audio "${{ inputs.audio_file }}" \
+            --plan-file "$GEN_DIR/scenes_plan.json" \
+            --out-dir "$GEN_DIR" \
+            --scene-name "${{ inputs.scene_name }}" \
+            --step finalize
+
+      - name: Upload audited bundle
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -283,9 +329,9 @@ jobs:
           path: output/generated/${{ inputs.episode_name }}
 
   render_and_mix:
-    needs: gen_part_3
+    needs: hydrogen_audit
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     permissions:
       actions: read
       contents: read
@@ -296,7 +342,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download finalized agent bundle
+      - name: Download audited agent bundle
         uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.episode_name }}-agent-bundle
@@ -318,10 +364,34 @@ jobs:
             fc-cache -f
           fi
 
-      - name: Render Manim scene (0 API calls)
+      - name: Render final Manim scene (auto-fix with 3.8-flash only if render fails)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           GEN_DIR="output/generated/${{ inputs.episode_name }}"
-          PYTHONPATH="$GEN_DIR" manim -q${{ inputs.quality }} "$GEN_DIR/scene.py" "${{ inputs.scene_name }}" --media_dir output/manim
+          if ! PYTHONPATH="$GEN_DIR" manim -q${{ inputs.quality }} "$GEN_DIR/scene.py" "${{ inputs.scene_name }}" --media_dir output/manim; then
+            echo "[warn] Render failed; triggering 3.8-flash auto-fix after 60s error delay..." >&2
+            python3 scripts/auto_manim_agent.py \
+              --timestamps "$GEN_DIR/timestamps.json" \
+              --audio "${{ inputs.audio_file }}" \
+              --plan-file "$GEN_DIR/scenes_plan.json" \
+              --out-dir "$GEN_DIR" \
+              --scene-name "${{ inputs.scene_name }}" \
+              --fix-models "gemini-3.8-flash,gemini-3.6-flash" \
+              --fix-thinking-level "high" \
+              --error-fix-delay 60 \
+              --max-fix-attempts 4 \
+              --quality-check l \
+              --step fix-render
+            PYTHONPATH="$GEN_DIR" manim -q${{ inputs.quality }} "$GEN_DIR/scene.py" "${{ inputs.scene_name }}" --media_dir output/manim
+          fi
+
+      - name: Upload updated agent bundle (if render fix ran)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.episode_name }}-agent-bundle-final
+          path: output/generated/${{ inputs.episode_name }}
 
       - name: Mix voiceover and SFX (No BGM, 0 API calls)
         run: |
