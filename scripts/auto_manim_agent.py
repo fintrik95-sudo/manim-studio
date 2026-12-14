@@ -173,12 +173,14 @@ class GeminiClient:
         thinking_level: str = "high",
         inter_call_delay: float = 300.0,
         error_fix_delay: float = 60.0,
+        max_model_attempts: int = 2,
     ) -> None:
         self.api_key = api_key
         self.models = models
         self.thinking_level = thinking_level
         self.inter_call_delay = inter_call_delay
         self.error_fix_delay = error_fix_delay
+        self.max_model_attempts = max(1, max_model_attempts)
         self.last_call_end_ts = 0.0
         self.call_count = 0
         self.history_log: list[dict[str, Any]] = []
@@ -209,7 +211,7 @@ class GeminiClient:
         for model in self.models:
             current_thinking = self.thinking_level.lower()
             use_thinking = current_thinking in ("low", "medium", "high", "xhigh")
-            for attempt in range(1, 5):
+            for attempt in range(1, self.max_model_attempts + 1):
                 # Normal calls wait inter_call_delay (e.g. 300s) after previous call finished.
                 # Error recovery calls already waited error_fix_delay (60s) right after the error.
                 if attempt == 1 and not is_error_recovery:
@@ -368,6 +370,126 @@ def format_window_timestamps(ts_data: dict[str, Any], start_sec: float, end_sec:
     return "\n".join(lines)
 
 
+def audit_python_file(
+    py_file: Path,
+    scene_name: str,
+    total_duration: float,
+    valid_icons: set[str],
+) -> list[str]:
+    """Static pre-render audit for one generated Python file."""
+    errors: list[str] = []
+    devanagari_re = re.compile(r"[\u0900-\u097F₹]")
+    src = py_file.read_text(encoding="utf-8", errors="replace")
+    try:
+        tree = ast.parse(src, filename=py_file.name)
+    except SyntaxError as exc:
+        return [f"{py_file.name}: SyntaxError line {exc.lineno}: {exc.msg}"]
+
+    for pat, msg in FORBIDDEN_CODE_PATTERNS:
+        if re.search(pat, src):
+            errors.append(f"{py_file.name}: {msg}")
+
+    has_manim_import = any(
+        (isinstance(n, ast.ImportFrom) and n.module == "manim")
+        or (isinstance(n, ast.Import) and any(a.name == "manim" for a in n.names))
+        for n in tree.body
+    )
+    if py_file.name in ("common.py", "scene.py") or py_file.name.startswith("part_"):
+        if not has_manim_import:
+            errors.append(f"{py_file.name}: Missing 'from manim import *' import.")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            val = node.value.strip()
+            if val.endswith(".svg"):
+                icon_name = Path(val).name
+                if icon_name not in valid_icons:
+                    errors.append(
+                        f"{py_file.name}: Unknown SVG icon '{val}'. Valid icons: {sorted(valid_icons)}"
+                    )
+
+        if isinstance(node, ast.Call):
+            func_name = ""
+            if isinstance(node.func, ast.Name):
+                func_name = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                func_name = node.func.attr
+            if func_name in ("MathTex", "Tex"):
+                for arg in node.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        if devanagari_re.search(arg.value):
+                            errors.append(
+                                f"{py_file.name}: {func_name} contains Hindi/₹ ('{arg.value[:40]}'); "
+                                "use Text(..., font='Noto Sans Devanagari') or Text(..., font='Inter') instead."
+                            )
+
+    if py_file.name == "common.py":
+        defined_names = set()
+        for n in tree.body:
+            if isinstance(n, ast.FunctionDef):
+                defined_names.add(n.name)
+            elif isinstance(n, ast.Assign):
+                for t in n.targets:
+                    if isinstance(t, ast.Name):
+                        defined_names.add(t.id)
+            elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+                defined_names.add(n.target.id)
+        for req_sym in ("BG", "sync_to", "clear_stage"):
+            if req_sym not in defined_names:
+                errors.append(f"common.py: Missing required symbol '{req_sym}'")
+
+    if py_file.name.startswith("part_"):
+        has_common_import = any(
+            isinstance(n, ast.ImportFrom) and n.module == "common"
+            for n in tree.body
+        )
+        if not has_common_import:
+            errors.append(f"{py_file.name}: Missing 'from common import *' import.")
+
+        render_fns = [
+            n for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "render"
+        ]
+        if not render_fns:
+            errors.append(f"{py_file.name}: Must define top-level function 'def render(scene):'")
+        else:
+            for node in ast.walk(render_fns[0]):
+                if isinstance(node, ast.Name) and node.id == "self":
+                    errors.append(f"{py_file.name}: Uses 'self' inside render(scene); use 'scene' instead.")
+                    break
+
+        sync_times: list[float] = []
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "sync_to"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, (int, float))
+            ):
+                t_val = float(node.args[1].value)
+                if t_val < 0 or t_val > total_duration + 3.0:
+                    errors.append(
+                        f"{py_file.name}: sync_to time {t_val:.2f}s out of bounds [0, {total_duration:.2f}s]"
+                    )
+                if sync_times and t_val < sync_times[-1] - 0.1:
+                    errors.append(
+                        f"{py_file.name}: Non-monotonic sync_to ({t_val:.2f}s < previous {sync_times[-1]:.2f}s)"
+                    )
+                sync_times.append(t_val)
+
+    if py_file.name == "scene.py":
+        has_scene = any(
+            isinstance(n, ast.ClassDef) and n.name == scene_name
+            for n in tree.body
+        )
+        if not has_scene:
+            errors.append(f"scene.py: Missing Scene class '{scene_name}'")
+
+    return errors
+
+
 def audit_generated_bundle(
     bundle_dir: Path,
     scene_name: str,
@@ -388,104 +510,8 @@ def audit_generated_bundle(
     if not part_files:
         errors.append("Missing required part_*.py files")
 
-    devanagari_re = re.compile(r"[\u0900-\u097F₹]")
-
     for py_file in py_files:
-        src = py_file.read_text(encoding="utf-8", errors="replace")
-        try:
-            tree = ast.parse(src, filename=py_file.name)
-        except SyntaxError as exc:
-            errors.append(f"{py_file.name}: SyntaxError line {exc.lineno}: {exc.msg}")
-            continue
-
-        for pat, msg in FORBIDDEN_CODE_PATTERNS:
-            if re.search(pat, src):
-                errors.append(f"{py_file.name}: {msg}")
-
-        # Check all string literals referencing .svg files
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                val = node.value.strip()
-                if val.endswith(".svg"):
-                    icon_name = Path(val).name
-                    if icon_name not in valid_icons:
-                        errors.append(
-                            f"{py_file.name}: Unknown SVG icon '{val}'. Valid icons: {sorted(valid_icons)}"
-                        )
-
-            # Check MathTex / Tex calls for Devanagari or Rupee symbol
-            if isinstance(node, ast.Call):
-                func_name = ""
-                if isinstance(node.func, ast.Name):
-                    func_name = node.func.id
-                elif isinstance(node.func, ast.Attribute):
-                    func_name = node.func.attr
-                if func_name in ("MathTex", "Tex"):
-                    for arg in node.args:
-                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                            if devanagari_re.search(arg.value):
-                                errors.append(
-                                    f"{py_file.name}: {func_name} contains Hindi/₹ ('{arg.value[:40]}'); "
-                                    "use Text(..., font='Noto Sans Devanagari') or Text(..., font='Inter') instead."
-                                )
-
-        if py_file.name == "common.py":
-            defined_names = set()
-            for n in tree.body:
-                if isinstance(n, ast.FunctionDef):
-                    defined_names.add(n.name)
-                elif isinstance(n, ast.Assign):
-                    for t in n.targets:
-                        if isinstance(t, ast.Name):
-                            defined_names.add(t.id)
-                elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
-                    defined_names.add(n.target.id)
-            for req_sym in ("BG", "sync_to", "clear_stage"):
-                if req_sym not in defined_names:
-                    errors.append(f"common.py: Missing required symbol '{req_sym}'")
-
-        if py_file.name.startswith("part_"):
-            render_fns = [
-                n for n in tree.body
-                if isinstance(n, ast.FunctionDef) and n.name == "render"
-            ]
-            if not render_fns:
-                errors.append(f"{py_file.name}: Must define top-level function 'def render(scene):'")
-            else:
-                for node in ast.walk(render_fns[0]):
-                    if isinstance(node, ast.Name) and node.id == "self":
-                        errors.append(f"{py_file.name}: Uses 'self' inside render(scene); use 'scene' instead.")
-                        break
-
-            # Check sync_to bounds and monotonicity for literal float args
-            sync_times: list[float] = []
-            for node in ast.walk(tree):
-                if (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Name)
-                    and node.func.id == "sync_to"
-                    and len(node.args) >= 2
-                    and isinstance(node.args[1], ast.Constant)
-                    and isinstance(node.args[1].value, (int, float))
-                ):
-                    t_val = float(node.args[1].value)
-                    if t_val < 0 or t_val > total_duration + 3.0:
-                        errors.append(
-                            f"{py_file.name}: sync_to time {t_val:.2f}s out of bounds [0, {total_duration:.2f}s]"
-                        )
-                    if sync_times and t_val < sync_times[-1] - 0.1:
-                        errors.append(
-                            f"{py_file.name}: Non-monotonic sync_to ({t_val:.2f}s < previous {sync_times[-1]:.2f}s)"
-                        )
-                    sync_times.append(t_val)
-
-        if py_file.name == "scene.py":
-            has_scene = any(
-                isinstance(n, ast.ClassDef) and n.name == scene_name
-                for n in tree.body
-            )
-            if not has_scene:
-                errors.append(f"scene.py: Missing Scene class '{scene_name}'")
+        errors.extend(audit_python_file(py_file, scene_name, total_duration, valid_icons))
 
     # Validate sfx_cues.json
     sfx_path = bundle_dir / "sfx_cues.json"
@@ -592,10 +618,19 @@ def main() -> int:
     parser.add_argument("--quality-check", default="l", help="Manim quality flag for verification check")
     parser.add_argument("--skip-render-check", action="store_true", help="Skip manim -ql execution check")
     parser.add_argument("--plan-only", action="store_true", help="Generate only the scene plan and execution strategy (1 API call), then exit")
+    parser.add_argument("--plan-file", default="", help="Optional existing scenes_plan.json to reuse (skips Plan API call)")
+    parser.add_argument(
+        "--step",
+        default="all",
+        choices=["all", "common", "part", "finalize"],
+        help="Run full pipeline or a single step (for split jobs with external wait timers)",
+    )
+    parser.add_argument("--part-index", type=int, default=1, help="1-based part index when --step part is used")
+    parser.add_argument("--max-model-attempts", type=int, default=2, help="Max retry attempts per model")
     args = parser.parse_args()
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key:
+    if not api_key and args.step != "finalize":
         print("ERROR: GEMINI_API_KEY is missing.", file=sys.stderr)
         return 1
 
@@ -641,6 +676,7 @@ def main() -> int:
         thinking_level=args.thinking_level,
         inter_call_delay=args.inter_call_delay,
         error_fix_delay=args.error_fix_delay,
+        max_model_attempts=args.max_model_attempts,
     )
 
     valid_icons = set(ctx["icons"])
@@ -732,42 +768,55 @@ Rules:
 """
 
     plan: dict[str, Any] = {}
-    for plan_attempt in range(1, 3):
-        plan_json_str = client.generate(
-            f"Scene Plan + SFX Cues (attempt {plan_attempt})",
-            plan_system,
-            plan_user,
-            expect="json",
+    if args.plan_file:
+        plan_src = Path(args.plan_file).resolve()
+        if not plan_src.is_file():
+            print(f"ERROR: plan-file not found: {plan_src}", file=sys.stderr)
+            return 1
+        plan = json.loads(plan_src.read_text(encoding="utf-8"))
+        print(f"[info] Reusing existing plan: {plan_src}", flush=True)
+    elif (out_dir / "scenes_plan.json").is_file() and args.step != "all":
+        plan = json.loads((out_dir / "scenes_plan.json").read_text(encoding="utf-8"))
+        print(f"[info] Loaded existing scenes_plan.json from {out_dir}", flush=True)
+    else:
+        for plan_attempt in range(1, 3):
+            plan_json_str = client.generate(
+                f"Scene Plan + SFX Cues (attempt {plan_attempt})",
+                plan_system,
+                plan_user,
+                expect="json",
+            )
+            candidate_plan = json.loads(plan_json_str)
+            cand_parts = candidate_plan.get("parts") or []
+            if (
+                isinstance(cand_parts, list)
+                and len(cand_parts) >= 1
+                and all(isinstance(p, dict) and "start_sec" in p and "end_sec" in p for p in cand_parts)
+            ):
+                plan = candidate_plan
+                break
+            print(f"[warn] Plan validation failed on attempt {plan_attempt}, retrying...", file=sys.stderr, flush=True)
+        if not plan:
+            raise RuntimeError("scenes_plan.json failed validation after retries.")
+
+    if not (out_dir / "scenes_plan.json").is_file() or not args.plan_file:
+        (out_dir / "scenes_plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if not (out_dir / "sfx_cues.json").is_file():
+        raw_cues = plan.get("sfx_cues") or []
+        clean_cues = [
+            {
+                "sfx": c["sfx"],
+                "time": round(float(c["time"]), 3),
+                "volume": round(max(0.05, min(0.8, float(c.get("volume", 0.30)))), 2),
+            }
+            for c in raw_cues
+            if isinstance(c, dict) and c.get("sfx") in valid_sfx and 0 <= float(c.get("time", -1)) <= total_duration
+        ]
+        (out_dir / "sfx_cues.json").write_text(
+            json.dumps({"episode": out_dir.name, "cues": clean_cues}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
         )
-        candidate_plan = json.loads(plan_json_str)
-        cand_parts = candidate_plan.get("parts") or []
-        if (
-            isinstance(cand_parts, list)
-            and len(cand_parts) >= 1
-            and all(isinstance(p, dict) and "start_sec" in p and "end_sec" in p for p in cand_parts)
-        ):
-            plan = candidate_plan
-            break
-        print(f"[warn] Plan validation failed on attempt {plan_attempt}, retrying...", file=sys.stderr, flush=True)
-    if not plan:
-        raise RuntimeError("scenes_plan.json failed validation after retries.")
-
-    (out_dir / "scenes_plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    raw_cues = plan.get("sfx_cues") or []
-    clean_cues = [
-        {
-            "sfx": c["sfx"],
-            "time": round(float(c["time"]), 3),
-            "volume": round(max(0.05, min(0.8, float(c.get("volume", 0.30)))), 2),
-        }
-        for c in raw_cues
-        if isinstance(c, dict) and c.get("sfx") in valid_sfx and 0 <= float(c.get("time", -1)) <= total_duration
-    ]
-    (out_dir / "sfx_cues.json").write_text(
-        json.dumps({"episode": out_dir.name, "cues": clean_cues}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
 
     parts = plan.get("parts") or []
     if len(parts) != part_count:
@@ -776,18 +825,29 @@ Rules:
     if part_count < 1:
         raise RuntimeError("scenes_plan.json returned 0 parts.")
 
-    if args.plan_only:
-        (out_dir / "agent_log.json").write_text(
+    def flush_agent_log() -> None:
+        log_path = out_dir / "agent_log.json"
+        prev_calls: list[dict[str, Any]] = []
+        if log_path.is_file():
+            try:
+                prev_calls = json.loads(log_path.read_text(encoding="utf-8")).get("calls", [])
+            except Exception:
+                prev_calls = []
+        all_calls = prev_calls + client.history_log
+        log_path.write_text(
             json.dumps(
                 {
-                    "total_api_calls": client.call_count,
+                    "total_api_calls": len(all_calls),
                     "models": models,
-                    "calls": client.history_log,
+                    "calls": all_calls,
                 },
                 indent=2,
             ),
             encoding="utf-8",
         )
+
+    if args.plan_only:
+        flush_agent_log()
         print(f"[done] Plan-only mode complete with {client.call_count} API call(s).", flush=True)
         return 0
 
@@ -799,6 +859,25 @@ Rules:
         "Strictly follow AGENTS.md, DATA_RULE.md, and manimce-best-practices.\n"
         "Write clean, bug-free Python code that renders at 1080p60 with zero overlapping mobjects and exact timestamp sync.\n"
         "Keep mobject counts modest (<200 objects per section; avoid 1000-dot loops or massive pixel grids) for fast, reliable 1080p60 rendering."
+    )
+
+    plan_overview = json.dumps(
+        {
+            "title": plan.get("title"),
+            "total_duration": plan.get("total_duration"),
+            "parts": [
+                {
+                    "part_number": p.get("part_number"),
+                    "sections": [
+                        {"id": s.get("id"), "title": s.get("title"), "visual_metaphor": s.get("visual_metaphor")}
+                        for s in (p.get("sections") or [])
+                    ],
+                }
+                for p in parts
+            ],
+        },
+        ensure_ascii=False,
+        indent=2,
     )
 
     common_prompt = f"""Write ONLY the complete Python file `common.py` for our ManimCE scene bundle.
@@ -815,23 +894,47 @@ Rules:
 - Fonts: "Inter" (EN/numbers/₹) and "Noto Sans Devanagari" (Hindi)
 - Valid SVG icons in assets/icons/: {ctx['icons']}
 
+=== APPROVED SCENE PLAN OVERVIEW ===
+{plan_overview}
+
 {f"=== EPISODE MASTER BRIEF (PRIORITIZE ITS COLORS/STYLE IF SPECIFIED) ==={chr(10)}{brief_text}{chr(10)}" if brief_text else ""}Requirements for `common.py`:
 1. Start with `from __future__ import annotations`, `from pathlib import Path`, `from manim import *`.
 2. Resolve `ASSETS_DIR` dynamically by walking upward from `Path(__file__).resolve()` until `(p / "assets").is_dir()` is found, with `ICONS_DIR = ASSETS_DIR / "icons"`.
-3. Define color constants `BG`, `CARD`, `BORDER`, `TEXT_MAIN`, `TEXT_MUTED`, `ACCENT_BLUE`, `ACCENT_GREEN`, `ACCENT_RED`, `ACCENT_AMBER`, `ACCENT_PURPLE` (matching the Episode Master Brief's palette/theme if specified, otherwise clean modern dark fintech colors).
+3. Define color constants `BG`, `CARD`, `BORDER`, `TEXT_MAIN`, `TEXT_MUTED`, `ACCENT_BLUE`, `ACCENT_GREEN`, `ACCENT_RED`, `ACCENT_AMBER`, `ACCENT_PURPLE` matching the visual style in the plan (or Master Brief if provided).
 4. Define `FONT_EN = "Inter"` and `FONT_HI = "Noto Sans Devanagari"`.
 5. Define `sync_to(scene: Scene, target_time: float) -> None`: waits `dt = target_time - scene.renderer.time` if `dt > 0.02`.
-6. Define `clear_stage(scene: Scene, run_time: float = 0.5) -> None`: clears updaters on all `scene.mobjects`, fades out visible drawable mobjects (`not isinstance(m, ValueTracker)` and `len(m.submobjects) > 0 or len(m.points) > 0`) if any exist, then calls `scene.clear()`.
+6. Define `clear_stage(scene: Scene, run_time: float = 0.5) -> None`: recursively clears updaters (`for sub in m.get_family(): sub.clear_updaters()`), fades out visible drawable mobjects (`not isinstance(m, ValueTracker)` and `(len(m.submobjects) > 0 or len(m.points) > 0)`) if any exist, then calls `scene.clear()`.
 7. Define `load_icon(filename: str, height: float = 0.55, color: str = ACCENT_BLUE) -> VMobject`: loads `ICONS_DIR / filename` with `SVGMobject(str(path))`, sets `.set_fill(opacity=0)`, `.set_stroke(color=color, width=2.8)`, `.height = height`, with safe fallback `Circle(...)`.
-8. Define `txt_en(s: str, size: int = 26, color: str = TEXT_MAIN, weight=NORMAL, max_width: float | None = None) -> Text` and `txt_hi(s: str, size: int = 24, color: str = TEXT_MAIN, weight=NORMAL, max_width: float | None = None) -> Text` (scaling down to `max_width` if provided and exceeded).
+8. Define `txt_en(s: str, size: int = 26, color: str = TEXT_MAIN, weight=NORMAL, max_width: float | None = None) -> Text` and `txt_hi(s: str, size: int = 24, color: str = TEXT_MAIN, weight=NORMAL, max_width: float | None = None) -> Text` (guarding `t.width > 1e-6` before calling `scale_to_fit_width(max_width)`).
 9. Define `card(width: float, height: float, stroke: str = BORDER, fill: str = CARD) -> RoundedRectangle` and any helpful reusable badge/header helper.
 10. Keep it pure ManimCE (`VMobject`-safe, zero `MathTex`/`Tex` with Hindi or ₹, zero deprecated symbols).
 Output ONLY valid Python code for `common.py`.
 """
-    common_code = client.generate("Generate common.py", code_system, common_prompt, expect="python")
-    (out_dir / "common.py").write_text(common_code + "\n", encoding="utf-8")
+    if args.step in ("all", "common"):
+        common_code = client.generate("Generate common.py", code_system, common_prompt, expect="python")
+        common_path = out_dir / "common.py"
+        common_path.write_text(common_code + "\n", encoding="utf-8")
+        common_errs = audit_python_file(common_path, args.scene_name, total_duration, valid_icons)
+        if common_errs:
+            print("[audit] common.py static issues:", file=sys.stderr, flush=True)
+            for e in common_errs:
+                print(f"  - {e}", file=sys.stderr, flush=True)
+            if args.step == "common":
+                flush_agent_log()
+                return 1
+        if args.step == "common":
+            flush_agent_log()
+            print(f"[done] Step 'common' complete ({client.call_count} API call).", flush=True)
+            return 0
+    else:
+        common_path = out_dir / "common.py"
+        if not common_path.is_file():
+            print(f"ERROR: common.py not found in {out_dir} for step '{args.step}'", file=sys.stderr)
+            return 1
+        common_code = common_path.read_text(encoding="utf-8")
 
-    for idx, part in enumerate(parts, start=1):
+    def generate_one_part(idx: int) -> None:
+        part = parts[idx - 1]
         p_start = float(part["start_sec"])
         p_end = float(part["end_sec"])
         part_prompt = f"""Write ONLY the complete Python file `part_{idx}.py` implementing Part {idx} of {part_count} ({p_start:.2f}s -> {p_end:.2f}s).
@@ -851,13 +954,13 @@ Output ONLY valid Python code for `common.py`.
 {ctx['icons']}
 
 === STRICT IMPLEMENTATION RULES ===
-1. Import `from manim import *` and helpers from `common` (e.g., `from common import *`).
+1. Start the file with `from __future__ import annotations`, `from manim import *`, and `from common import *`.
 2. Define `def render(scene: Scene) -> None:` as the single entry point for Part {idx}.
 3. Call `scene.play(...)`, `scene.wait(...)`, `sync_to(scene, t)`, `clear_stage(scene)` (never `self.play` — use `scene`!).
-4. Make every visual rich, clear, educational, 3b1b/fintech quality: diagrams, comparison cards, animated bars/charts (`Axes`, `axes.plot(...)`), timelines, step-by-step math/logic, arrows, highlights, and Lucide icons.
-5. Keep all objects comfortably inside `[-6.2, 6.2] x [-3.3, 3.3]` with zero overlapping text! Use `max_width` on `txt_en`/`txt_hi` whenever needed and wrap multi-line Hindi strings with `\\n`.
+4. Make every visual rich, clear, educational, 3b1b quality: smooth kinematics, clear geometry, step-by-step math/logic, arrows, highlights, and Lucide icons.
+5. No element should overlap with any other element. Wrap multi-line Hindi strings cleanly with `\\n` and use `max_width` on `txt_en`/`txt_hi` whenever needed.
 6. NEVER put Devanagari Hindi or `₹` inside `MathTex()` or `Tex()`. Use `txt_hi()` / `txt_en()` instead.
-7. NEVER put non-`VMobject`s inside `VGroup()`.
+7. NEVER put `ValueTracker` or other non-`VMobject`s inside `VGroup()`. Keep `always_redraw(...)` returning a non-empty `VMobject`.
 8. All `sync_to(scene, t)` timestamps MUST be monotonically increasing within `[{p_start:.2f}, {p_end:.2f}]`.
 9. Always end each section and the end of `render(scene)` by calling `clear_stage(scene)` cleanly so nothing remains on screen for the next section/part!
 10. ZERO subtitles/captions of spoken audio.
@@ -865,11 +968,43 @@ Output ONLY valid Python code for `common.py`.
 Output ONLY valid Python code for `part_{idx}.py`.
 """
         part_code = client.generate(f"Generate part_{idx}.py", code_system, part_prompt, expect="python")
-        (out_dir / f"part_{idx}.py").write_text(part_code + "\n", encoding="utf-8")
+        part_path = out_dir / f"part_{idx}.py"
+        part_path.write_text(part_code + "\n", encoding="utf-8")
+
+    if args.step == "part":
+        if args.part_index < 1 or args.part_index > part_count:
+            print(f"ERROR: --part-index {args.part_index} out of range [1, {part_count}]", file=sys.stderr)
+            return 1
+        generate_one_part(args.part_index)
+        part_errs = audit_python_file(out_dir / f"part_{args.part_index}.py", args.scene_name, total_duration, valid_icons)
+        flush_agent_log()
+        if part_errs:
+            print(f"[audit] part_{args.part_index}.py static issues:", file=sys.stderr, flush=True)
+            for e in part_errs:
+                print(f"  - {e}", file=sys.stderr, flush=True)
+            return 1
+        print(f"[done] Step 'part_{args.part_index}' complete ({client.call_count} API call).", flush=True)
+        return 0
+
+    if args.step == "all":
+        for idx in range(1, part_count + 1):
+            generate_one_part(idx)
 
     # Write scene.py wrapper
     scene_code = build_scene_wrapper(out_dir, args.scene_name, part_count, total_duration)
     (out_dir / "scene.py").write_text(scene_code, encoding="utf-8")
+
+    if args.step == "finalize":
+        audit_errors = audit_generated_bundle(
+            out_dir, args.scene_name, total_duration, valid_icons, valid_sfx
+        )
+        if audit_errors:
+            print(f"[audit] Found {len(audit_errors)} static issue(s):", file=sys.stderr, flush=True)
+            for err in audit_errors:
+                print(f"  - {err}", file=sys.stderr, flush=True)
+            return 1
+        print("[done] Finalize static bundle audit passed.", flush=True)
+        return 0
 
     # ------------------------------------------------------------------
     # STEP 3 & 4: Pre-Render Audit + Fast Manim Check + Auto-Fix Loop
