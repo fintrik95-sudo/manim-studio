@@ -591,6 +591,7 @@ def main() -> int:
     parser.add_argument("--max-fix-attempts", type=int, default=8, help="Max auto-fix attempts on errors")
     parser.add_argument("--quality-check", default="l", help="Manim quality flag for verification check")
     parser.add_argument("--skip-render-check", action="store_true", help="Skip manim -ql execution check")
+    parser.add_argument("--plan-only", action="store_true", help="Generate only the scene plan and execution strategy (1 API call), then exit")
     args = parser.parse_args()
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -654,6 +655,21 @@ def main() -> int:
         "Strictly obey ALL rules in AGENTS.md, DATA_RULE.md, and the manim-composer skill.\n"
         "Output ONLY valid JSON (no prose outside JSON)."
     )
+    parts_rule = (
+        f"- YOU decide how many contiguous parts (1 or more) to split the {total_duration:.2f}s timeline into (covering 0.0s to {total_duration:.2f}s with NO gaps and NO overlaps), and explain in `execution_strategy` how many API requests you need to generate the complete Manim code (and whether 1 request or multiple requests is safer)."
+        if args.plan_only
+        else f"- Split the {total_duration:.2f}s timeline cleanly into EXACTLY {part_count} contiguous parts covering 0.0s to {total_duration:.2f}s with NO gaps and NO overlaps."
+    )
+    strategy_schema = (
+        '  "execution_strategy": {\n'
+        '    "recommended_parts": 2,\n'
+        '    "estimated_code_requests": 3,\n'
+        '    "single_request_possible": false,\n'
+        '    "reasoning": "Why this step/request count is optimal for quality and zero errors"\n'
+        '  },\n'
+        if args.plan_only
+        else ""
+    )
     plan_user = f"""Create a complete scene-by-scene visual plan and SFX cue sheet from this Whisper transcript.
 
 === AGENTS.md ===
@@ -680,7 +696,7 @@ Return ONE JSON object with exact keys:
 {{
   "title": "Episode title",
   "total_duration": {total_duration:.2f},
-  "parts": [
+{strategy_schema}  "parts": [
     {{
       "part_number": 1,
       "start_sec": 0.0,
@@ -692,11 +708,11 @@ Return ONE JSON object with exact keys:
           "start_sec": 0.0,
           "end_sec": 55.0,
           "narration_summary": "What the Hindi voiceover explains here",
-          "visual_metaphor": "Concrete 3b1b/fintech visual diagram, cards, charts, comparisons, or animations — ZERO captions/subtitles",
+          "visual_metaphor": "Concrete 3b1b/fintech visual plan — ZERO captions/subtitles",
           "icons": ["tag.svg"],
           "key_beats": [
-            {{"time": 2.5, "action": "FadeIn main card + icon"}},
-            {{"time": 12.0, "action": "Animate comparison bar or equation"}}
+            {{"time": 2.5, "action": "Reveal visual element"}},
+            {{"time": 12.0, "action": "Animate next visual step"}}
           ]
         }}
       ]
@@ -708,10 +724,11 @@ Return ONE JSON object with exact keys:
 }}
 
 Rules:
-- Split the {total_duration:.2f}s timeline cleanly into EXACTLY {part_count} contiguous parts covering 0.0s to {total_duration:.2f}s with NO gaps and NO overlaps.
-- ZERO subtitles or verbatim spoken-word captions on screen. Show only crisp conceptual labels, round hypothetical numbers (per DATA_RULE.md), diagrams, graphs, timelines, and icons.
+{parts_rule}
+- No element should overlap with any other element.
+- ZERO subtitles or verbatim spoken-word captions on screen.
 - Every icon in `icons` MUST be from the valid SVG icons list.
-- Every sfx in `sfx_cues` MUST be from the valid SFX list, with 0 <= time <= {total_duration:.2f} and volume between 0.18 and 0.40 (tasteful, ~18-35 cues total across the whole video).
+- Every sfx in `sfx_cues` MUST be from the valid SFX list, with 0 <= time <= {total_duration:.2f} and volume between 0.18 and 0.40.
 """
 
     plan: dict[str, Any] = {}
@@ -758,6 +775,21 @@ Rules:
         part_count = len(parts)
     if part_count < 1:
         raise RuntimeError("scenes_plan.json returned 0 parts.")
+
+    if args.plan_only:
+        (out_dir / "agent_log.json").write_text(
+            json.dumps(
+                {
+                    "total_api_calls": client.call_count,
+                    "models": models,
+                    "calls": client.history_log,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        print(f"[done] Plan-only mode complete with {client.call_count} API call(s).", flush=True)
+        return 0
 
     # ------------------------------------------------------------------
     # STEP 2: Generate common.py + part_1..part_N (ManimCE Code)
