@@ -49,11 +49,11 @@ on:
       thinking_level:
         description: "Gemini 4 Hydrogen thinking level"
         required: false
-        default: "high"
+        default: "xhigh"
         type: choice
         options:
-          - high
           - xhigh
+          - high
           - medium
       inter_call_delay:
         description: "Seconds to wait after a Gemini request finishes before the next normal request"
@@ -139,7 +139,8 @@ jobs:
       - name: Register project fonts
         run: |
           if [ -d "assets/fonts" ] && [ "$(ls -A assets/fonts)" ]; then
-            mkdir -p ~/.local/share/fonts
+            mkdir -p /usr/local/share/fonts ~/.local/share/fonts
+            cp assets/fonts/* /usr/local/share/fonts/
             cp assets/fonts/* ~/.local/share/fonts/
             fc-cache -f
           fi
@@ -179,9 +180,9 @@ jobs:
       - name: Mix voiceover, BGM, and SFX into final video
         run: |
           GEN_DIR="output/generated/${{ inputs.episode_name }}"
-          RAW_VIDEO=$(find output/manim/videos -type f -name "${{ inputs.scene_name }}.mp4" | head -n 1)
+          RAW_VIDEO=$(find output/manim/videos -type f -name "${{ inputs.scene_name }}.mp4" -not -path "*/partial_movie_files/*" | head -n 1)
           if [ -z "$RAW_VIDEO" ]; then
-            RAW_VIDEO=$(find output/manim/videos -type f -name "*.mp4" | head -n 1)
+            RAW_VIDEO=$(find output/manim/videos -type f -name "*.mp4" -not -path "*/partial_movie_files/*" | head -n 1)
           fi
           if [ -z "$RAW_VIDEO" ] || [ ! -f "$RAW_VIDEO" ]; then
             echo "ERROR: Rendered Manim MP4 not found under output/manim/videos" >&2

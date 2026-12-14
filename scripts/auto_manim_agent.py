@@ -207,7 +207,8 @@ class GeminiClient:
         last_error: Exception | None = None
 
         for model in self.models:
-            use_thinking = self.thinking_level.lower() in ("low", "medium", "high", "xhigh")
+            current_thinking = self.thinking_level.lower()
+            use_thinking = current_thinking in ("low", "medium", "high", "xhigh")
             for attempt in range(1, 5):
                 # Normal calls wait inter_call_delay (e.g. 300s) after previous call finished.
                 # Error recovery calls already waited error_fix_delay (60s) right after the error.
@@ -220,7 +221,7 @@ class GeminiClient:
                     "temperature": 0.4,
                 }
                 if use_thinking:
-                    gen_cfg["thinkingConfig"] = {"thinkingLevel": self.thinking_level.lower()}
+                    gen_cfg["thinkingConfig"] = {"thinkingLevel": current_thinking}
 
                 payload = {
                     "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -240,7 +241,7 @@ class GeminiClient:
                 try:
                     print(
                         f"[api #{self.call_count}] {purpose} -> model={model} "
-                        f"(thinking={self.thinking_level if use_thinking else 'default'}, attempt={attempt})",
+                        f"(thinking={current_thinking if use_thinking else 'default'}, attempt={attempt})",
                         flush=True,
                     )
                     with urllib.request.urlopen(req, timeout=300) as resp:
@@ -294,7 +295,11 @@ class GeminiClient:
                     last_error = RuntimeError(f"{model} HTTP {exc.code}: {body}")
                     print(f"[warn] {last_error}", file=sys.stderr, flush=True)
                     if exc.code == 400 and use_thinking and "thinking" in body.lower():
-                        use_thinking = False
+                        if current_thinking == "xhigh":
+                            print("[warn] 'xhigh' thinking rejected; falling back to 'high'...", file=sys.stderr, flush=True)
+                            current_thinking = "high"
+                        else:
+                            use_thinking = False
                         print(f"[rate] Waiting {self.error_fix_delay:.0f}s after error before retry...", file=sys.stderr, flush=True)
                         time.sleep(self.error_fix_delay)
                         continue
