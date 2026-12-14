@@ -60,7 +60,7 @@ on:
 jobs:
   gen_common:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 90
     permissions:
       actions: read
       contents: read
@@ -116,7 +116,7 @@ jobs:
     needs: gen_common
     environment: gap-5min
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 90
     permissions:
       actions: read
       contents: read
@@ -169,7 +169,7 @@ jobs:
     needs: gen_part_1
     environment: gap-5min
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 90
     permissions:
       actions: read
       contents: read
@@ -222,7 +222,7 @@ jobs:
     needs: gen_part_2
     environment: gap-5min
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 90
     permissions:
       actions: read
       contents: read
@@ -283,7 +283,7 @@ jobs:
     needs: gen_part_3
     environment: gap-5min
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 90
     permissions:
       actions: read
       contents: read
