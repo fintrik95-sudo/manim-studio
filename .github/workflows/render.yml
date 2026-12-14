@@ -39,6 +39,7 @@ on:
 jobs:
   render:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     permissions:
       actions: read
       contents: read
@@ -53,7 +54,8 @@ jobs:
       - name: Register project fonts
         run: |
           if [ -d "assets/fonts" ] && [ "$(ls -A assets/fonts)" ]; then
-            mkdir -p ~/.local/share/fonts
+            mkdir -p /usr/local/share/fonts ~/.local/share/fonts
+            cp assets/fonts/* /usr/local/share/fonts/
             cp assets/fonts/* ~/.local/share/fonts/
             fc-cache -f
           fi
@@ -73,9 +75,9 @@ jobs:
 
       - name: Mix voiceover and SFX into final video
         run: |
-          RAW_VIDEO=$(find output/videos -type f -name "${{ inputs.scene_name }}.mp4" | head -n 1)
+          RAW_VIDEO=$(find output/videos -type f -name "${{ inputs.scene_name }}.mp4" -not -path "*/partial_movie_files/*" | head -n 1)
           if [ -z "$RAW_VIDEO" ]; then
-            RAW_VIDEO=$(find output/videos -type f -name "*.mp4" | head -n 1)
+            RAW_VIDEO=$(find output/videos -type f -name "*.mp4" -not -path "*/partial_movie_files/*" | head -n 1)
           fi
           if [ -z "$RAW_VIDEO" ] || [ ! -f "$RAW_VIDEO" ]; then
             echo "ERROR: No rendered MP4 found under output/videos" >&2

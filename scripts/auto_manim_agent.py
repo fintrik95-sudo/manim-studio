@@ -424,6 +424,16 @@ def audit_python_file(
                                 f"{py_file.name}: {func_name} contains Hindi/₹ ('{arg.value[:40]}'); "
                                 "use Text(..., font='Noto Sans Devanagari') or Text(..., font='Inter') instead."
                             )
+            if func_name == "play":
+                for arg in node.args:
+                    if (
+                        isinstance(arg, ast.Call)
+                        and isinstance(arg.func, ast.Attribute)
+                        and arg.func.attr in ("add", "remove", "clear", "wait")
+                    ):
+                        errors.append(
+                            f"{py_file.name}: Invalid '{arg.func.attr}(...)' call inside play(); call it before play()."
+                        )
 
     if py_file.name == "common.py":
         defined_names = set()
