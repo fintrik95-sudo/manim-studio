@@ -1148,7 +1148,7 @@ If improvements are needed, return ONLY a JSON object mapping ONLY modified file
     # ------------------------------------------------------------------
     # STEP 3 & 4: Pre-Render Audit + Manim Check + Auto-Fix Loop (fix_client)
     # ------------------------------------------------------------------
-    check_quality = args.quality if False else args.quality_check
+    check_quality = args.quality_check
     for fix_round in range(0, args.max_fix_attempts + 1):
         audit_errors = audit_generated_bundle(
             out_dir, args.scene_name, total_duration, valid_icons, valid_sfx

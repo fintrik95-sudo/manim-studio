@@ -52,15 +52,29 @@ on:
           - h
           - m
           - l
-      thinking_level:
-        description: "Gemini 4 Hydrogen thinking level"
+      primary_model:
+        description: "Primary Gemini model for code generation"
         required: false
-        default: "xhigh"
+        default: "gemini-3.8-flash"
         type: choice
         options:
-          - xhigh
+          - gemini-3.8-flash
+          - gemini-4-hydrogen
+          - gemini-3.6-flash
+      thinking_level:
+        description: "Gemini thinking level (clamped to high for non-Hydrogen models)"
+        required: false
+        default: "high"
+        type: choice
+        options:
           - high
+          - xhigh
           - medium
+      run_hydrogen_audit:
+        description: "Run optional final Hydrogen quality audit (disable if Hydrogen quota reached)"
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   gen_common:
@@ -106,8 +120,8 @@ jobs:
             --plan-file "$GEN_DIR/scenes_plan.json" \
             --out-dir "$GEN_DIR" \
             --scene-name "${{ inputs.scene_name }}" \
-            --primary-model "gemini-4-hydrogen" \
-            --fallback-models "gemini-3.8-flash,gemini-3.6-flash" \
+            --primary-model "${{ inputs.primary_model }}" \
+            --fallback-models "gemini-3.6-flash" \
             --fix-models "gemini-3.8-flash,gemini-3.6-flash" \
             --thinking-level "${{ inputs.thinking_level }}" \
             --fix-thinking-level "high" \
@@ -158,8 +172,8 @@ jobs:
             --plan-file "$GEN_DIR/scenes_plan.json" \
             --out-dir "$GEN_DIR" \
             --scene-name "${{ inputs.scene_name }}" \
-            --primary-model "gemini-4-hydrogen" \
-            --fallback-models "gemini-3.8-flash,gemini-3.6-flash" \
+            --primary-model "${{ inputs.primary_model }}" \
+            --fallback-models "gemini-3.6-flash" \
             --fix-models "gemini-3.8-flash,gemini-3.6-flash" \
             --thinking-level "${{ inputs.thinking_level }}" \
             --fix-thinking-level "high" \
@@ -211,8 +225,8 @@ jobs:
             --plan-file "$GEN_DIR/scenes_plan.json" \
             --out-dir "$GEN_DIR" \
             --scene-name "${{ inputs.scene_name }}" \
-            --primary-model "gemini-4-hydrogen" \
-            --fallback-models "gemini-3.8-flash,gemini-3.6-flash" \
+            --primary-model "${{ inputs.primary_model }}" \
+            --fallback-models "gemini-3.6-flash" \
             --fix-models "gemini-3.8-flash,gemini-3.6-flash" \
             --thinking-level "${{ inputs.thinking_level }}" \
             --fix-thinking-level "high" \
@@ -264,8 +278,8 @@ jobs:
             --plan-file "$GEN_DIR/scenes_plan.json" \
             --out-dir "$GEN_DIR" \
             --scene-name "${{ inputs.scene_name }}" \
-            --primary-model "gemini-4-hydrogen" \
-            --fallback-models "gemini-3.8-flash,gemini-3.6-flash" \
+            --primary-model "${{ inputs.primary_model }}" \
+            --fallback-models "gemini-3.6-flash" \
             --fix-models "gemini-3.8-flash,gemini-3.6-flash" \
             --thinking-level "${{ inputs.thinking_level }}" \
             --fix-thinking-level "high" \
@@ -292,6 +306,7 @@ jobs:
           path: output/generated/${{ inputs.episode_name }}
 
   hydrogen_audit:
+    if: ${{ inputs.run_hydrogen_audit }}
     needs: gen_part_3
     environment: gap-5min
     runs-on: ubuntu-latest
@@ -345,7 +360,8 @@ jobs:
           path: output/generated/${{ inputs.episode_name }}
 
   render_and_mix:
-    needs: hydrogen_audit
+    if: ${{ !cancelled() && (needs.gen_part_3.result == 'success') && (needs.hydrogen_audit.result == 'success' || needs.hydrogen_audit.result == 'skipped') }}
+    needs: [gen_part_3, hydrogen_audit]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -358,10 +374,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download audited agent bundle
+      - name: Download audited agent bundle (if Hydrogen audit ran)
+        if: ${{ inputs.run_hydrogen_audit }}
         uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.episode_name }}-agent-bundle
+          path: output/generated/${{ inputs.episode_name }}
+
+      - name: Download step4 bundle (when Hydrogen audit skipped)
+        if: ${{ !inputs.run_hydrogen_audit }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.episode_name }}-step4
           path: output/generated/${{ inputs.episode_name }}
 
       - name: Ensure ffmpeg and ffprobe are installed
@@ -395,10 +419,12 @@ jobs:
               --scene-name "${{ inputs.scene_name }}" \
               --fix-models "gemini-3.8-flash,gemini-3.6-flash" \
               --fix-thinking-level "high" \
+              --inter-call-delay 0 \
               --error-fix-delay 60 \
               --max-fix-attempts 4 \
               --quality-check l \
               --step fix-render
+            rm -rf output/manim
             PYTHONPATH="$GEN_DIR" manim -q${{ inputs.quality }} "$GEN_DIR/scene.py" "${{ inputs.scene_name }}" --media_dir output/manim
           fi
 
