@@ -60,7 +60,7 @@ on:
 jobs:
   gen_common:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     permissions:
       actions: read
       contents: read
@@ -99,7 +99,8 @@ jobs:
             --fix-models "gemini-3.8-flash,gemini-3.6-flash" \
             --thinking-level "${{ inputs.thinking_level }}" \
             --fix-thinking-level "high" \
-            --max-model-attempts 2 \
+            --inter-call-delay 0 \
+            --max-model-attempts 3 \
             --max-fix-attempts 2 \
             --error-fix-delay 60 \
             --step common
@@ -115,7 +116,7 @@ jobs:
     needs: gen_common
     environment: gap-5min
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     permissions:
       actions: read
       contents: read
@@ -150,7 +151,8 @@ jobs:
             --fix-models "gemini-3.8-flash,gemini-3.6-flash" \
             --thinking-level "${{ inputs.thinking_level }}" \
             --fix-thinking-level "high" \
-            --max-model-attempts 2 \
+            --inter-call-delay 0 \
+            --max-model-attempts 3 \
             --max-fix-attempts 2 \
             --error-fix-delay 60 \
             --step part \
@@ -167,7 +169,7 @@ jobs:
     needs: gen_part_1
     environment: gap-5min
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     permissions:
       actions: read
       contents: read
@@ -202,7 +204,8 @@ jobs:
             --fix-models "gemini-3.8-flash,gemini-3.6-flash" \
             --thinking-level "${{ inputs.thinking_level }}" \
             --fix-thinking-level "high" \
-            --max-model-attempts 2 \
+            --inter-call-delay 0 \
+            --max-model-attempts 3 \
             --max-fix-attempts 2 \
             --error-fix-delay 60 \
             --step part \
@@ -219,7 +222,7 @@ jobs:
     needs: gen_part_2
     environment: gap-5min
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     permissions:
       actions: read
       contents: read
@@ -254,7 +257,8 @@ jobs:
             --fix-models "gemini-3.8-flash,gemini-3.6-flash" \
             --thinking-level "${{ inputs.thinking_level }}" \
             --fix-thinking-level "high" \
-            --max-model-attempts 2 \
+            --inter-call-delay 0 \
+            --max-model-attempts 3 \
             --max-fix-attempts 2 \
             --error-fix-delay 60 \
             --step part \

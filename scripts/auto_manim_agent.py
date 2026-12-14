@@ -208,13 +208,15 @@ class GeminiClient:
     ) -> str:
         last_error: Exception | None = None
 
-        for model in self.models:
+        for model_idx, model in enumerate(self.models):
             current_thinking = self.thinking_level.lower()
+            if current_thinking == "xhigh" and "hydrogen" not in model.lower():
+                current_thinking = "high"
             use_thinking = current_thinking in ("low", "medium", "high", "xhigh")
             for attempt in range(1, self.max_model_attempts + 1):
-                # Normal calls wait inter_call_delay (e.g. 300s) after previous call finished.
-                # Error recovery calls already waited error_fix_delay (60s) right after the error.
-                if attempt == 1 and not is_error_recovery:
+                # Normal calls wait inter_call_delay after previous call finished.
+                # Error recovery and fallback retries already waited error_fix_delay after the error.
+                if model_idx == 0 and attempt == 1 and not is_error_recovery:
                     self._wait_rate_limit(min_delay=self.inter_call_delay)
                 self.call_count += 1
 
