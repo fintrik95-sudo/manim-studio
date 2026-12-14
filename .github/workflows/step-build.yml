@@ -28,6 +28,11 @@ on:
         required: true
         default: "sikke_ki_paheli-plan"
         type: string
+      step1_run_id:
+        description: "Optional existing run ID containing sikke_ki_paheli-step1 (common.py) to reuse without API call"
+        required: false
+        default: "49322164598"
+        type: string
       episode_name:
         description: "Short slug for output artifacts"
         required: true
@@ -68,22 +73,29 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download timestamps and approved plan artifacts
+      - name: Download timestamps and approved plan artifacts (or existing step1)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p output/timestamps "output/generated/${{ inputs.episode_name }}"
-          gh run download "${{ inputs.timestamps_run_id }}" -n "${{ inputs.timestamps_artifact_name }}" -D output/timestamps
-          gh run download "${{ inputs.plan_run_id }}" -n "${{ inputs.plan_artifact_name }}" -D "output/generated/${{ inputs.episode_name }}"
-          TS_PATH=$(find output/timestamps -type f -name "timestamps.json" | head -n 1)
-          cp "$TS_PATH" "output/generated/${{ inputs.episode_name }}/timestamps.json"
+          if [ -n "${{ inputs.step1_run_id }}" ]; then
+            echo "Reusing common.py bundle from run ${{ inputs.step1_run_id }}"
+            gh run download "${{ inputs.step1_run_id }}" -n "${{ inputs.episode_name }}-step1" -D "output/generated/${{ inputs.episode_name }}"
+          else
+            gh run download "${{ inputs.timestamps_run_id }}" -n "${{ inputs.timestamps_artifact_name }}" -D output/timestamps
+            gh run download "${{ inputs.plan_run_id }}" -n "${{ inputs.plan_artifact_name }}" -D "output/generated/${{ inputs.episode_name }}"
+            TS_PATH=$(find output/timestamps -type f -name "timestamps.json" | head -n 1)
+            cp "$TS_PATH" "output/generated/${{ inputs.episode_name }}/timestamps.json"
+          fi
 
       - name: Set up Python
+        if: ${{ inputs.step1_run_id == '' }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Generate common.py (Request 1/4)
+        if: ${{ inputs.step1_run_id == '' }}
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
